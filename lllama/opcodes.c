@@ -41,6 +41,8 @@ const char *opcode_to_string(uint8_t opcode) {
     return "STRING";
   case OP_SEXP:
     return "SEXP";
+  case OP_STI:
+    return "STI";
   case OP_STA:
     return "STA";
   case OP_JMP:
@@ -63,6 +65,14 @@ const char *opcode_to_string(uint8_t opcode) {
     return "LD_ARG";
   case OP_LD_CLO:
     return "LD_CLO";
+  case OP_LDA_GLO:
+    return "LDA_GLO";
+  case OP_LDA_LOC:
+    return "LDA_LOC";
+  case OP_LDA_ARG:
+    return "LDA_ARG";
+  case OP_LDA_CLO:
+    return "LDA_CLO";
   case OP_ST_GLO:
     return "ST_GLO";
   case OP_ST_LOC:

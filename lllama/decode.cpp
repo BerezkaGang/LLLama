@@ -8,9 +8,13 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 
-#include "decode.h"
+#include "decode.hpp"
 
 static void print_escaped_string(FILE *f, const char *s) {
+  if (!s) {
+    fprintf(f, "<invalid string offset>");
+    return;
+  }
   for (const uint8_t *p = (const uint8_t *)s; *p; p++) {
     switch (*p) {
     case '"':
@@ -46,7 +50,7 @@ static void print_escaped_string(FILE *f, const char *s) {
   }
 }
 
-size_t getOperandsCount(uint8_t opcode) {
+size_t get_operands_count(uint8_t opcode) {
   switch (opcode) {
   case OP_BINOP_ADD:
   case OP_BINOP_SUB:
@@ -74,17 +78,22 @@ size_t getOperandsCount(uint8_t opcode) {
   case OP_PATT_BOXED:
   case OP_PATT_UNBOXED:
   case OP_PATT_CLOSURE:
+  case OP_STI:
   case OP_EOF:
     return 0;
   case OP_CONST:
   case OP_STRING:
   case OP_JMP:
   case OP_CJMP_Z:
-  case OP_CJMP_NZ: 
+  case OP_CJMP_NZ:
   case OP_LD_GLO:
   case OP_LD_LOC:
   case OP_LD_ARG:
   case OP_LD_CLO:
+  case OP_LDA_GLO:
+  case OP_LDA_LOC:
+  case OP_LDA_ARG:
+  case OP_LDA_CLO:
   case OP_ST_GLO:
   case OP_ST_LOC:
   case OP_ST_ARG:
@@ -110,20 +119,24 @@ size_t getOperandsCount(uint8_t opcode) {
   }
 }
 
-Instr readInstr(byte_reader* reader) {
-  Instr instr;
+Instr read_instr(byte_reader* reader) {
+  Instr instr{};
   instr.opcode = reader_u8(reader);
-  for (size_t i = 0; i < getOperandsCount(instr.opcode); ++i) {
+  for (size_t i = 0; i < get_operands_count(instr.opcode); ++i) {
     instr.operands[i] = reader_i32(reader);
   }
   if (instr.opcode == OP_CLOSURE) {
-    static constexpr size_t DESIGNATION_SIZE = sizeof(uint8_t) + sizeof(uint32_t);
-    reader_skip(reader, instr.operands[2] * DESIGNATION_SIZE);
+    int32_t n = instr.operands[1];
+    instr.designations.resize(n);
+    for (int32_t i = 0; i < n; ++i) {
+      instr.designations[i].kind = reader_u8(reader);
+      instr.designations[i].index = reader_i32(reader);
+    }
   }
   return instr;
 }
 
-void printInstr(FILE* f, byte_reader* reader, const bytecode *bc, Instr instr) {
+void print_instr(FILE* f, byte_reader* reader, const bytecode *bc, Instr instr) {
   uint8_t x = instr.opcode;
 
   switch (x) {
@@ -140,6 +153,7 @@ void printInstr(FILE* f, byte_reader* reader, const bytecode *bc, Instr instr) {
   case OP_BINOP_NE:
   case OP_BINOP_AND:
   case OP_BINOP_OR:
+  case OP_STI:
     fprintf(f, "%s", opcode_to_string(x));
     break;
 
@@ -152,6 +166,10 @@ void printInstr(FILE* f, byte_reader* reader, const bytecode *bc, Instr instr) {
   case OP_LD_LOC:
   case OP_LD_ARG:
   case OP_LD_CLO:
+  case OP_LDA_GLO:
+  case OP_LDA_LOC:
+  case OP_LDA_ARG:
+  case OP_LDA_CLO:
   case OP_ST_GLO:
   case OP_ST_LOC:
   case OP_ST_ARG:
@@ -161,7 +179,7 @@ void printInstr(FILE* f, byte_reader* reader, const bytecode *bc, Instr instr) {
 
   case OP_STRING:
     fprintf(f, "%s\t", opcode_to_string(x));
-    print_escaped_string(f, bytecode_get_string(bc, instr.operands[1]));
+    print_escaped_string(f, bytecode_get_string(bc, instr.operands[0]));
     break;
 
   case OP_SEXP:
@@ -211,12 +229,9 @@ void printInstr(FILE* f, byte_reader* reader, const bytecode *bc, Instr instr) {
     fprintf(f, "%s\t0x%.8x %d", opcode_to_string(x),
             (unsigned int)instr.operands[0], n);
 
-    size_t pos = reader_pos(reader); 
-    for (int32_t i = 0; i < n; i++) {
-      uint8_t ref = reader_u8(reader);
-      fprintf(f, " %u %d", (unsigned int)ref, reader_i32(reader));
+    for (const Designation &d : instr.designations) {
+      fprintf(f, " %u %d", (unsigned int)d.kind, d.index);
     }
-    reader_seek(reader, pos);
     break;
   }
 
