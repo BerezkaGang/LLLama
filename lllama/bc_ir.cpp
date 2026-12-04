@@ -1,501 +1,708 @@
 #include <cstddef>
-#include <iostream>
+#include <cstdio>
 #include <memory>
-#include <string_view>
+#include <string>
+#include <unordered_map>
+#include <utility>
+
 extern "C" {
 #include "bytecode.h"
 #include "opcodes.h"
 #include "runtime_common.h"
+#include "runtime_functions.h"
+#include "stack.h"
 }
-#include "bc_ir.h"
-#include "decode.h"
+
+ptrt *lama_globals = nullptr;
+ptrt *lama_frame = nullptr;
+
+#include "bc_ir.hpp"
+#include "bc_ir_internal.hpp"
+#include "decode.hpp"
+#include "function_emitter.hpp"
+#include "lllama/log.hpp"
+#include "modules.hpp"
 
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <llvm/ADT/StringRef.h>
+#include <llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>
+#include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
+#include <llvm/ExecutionEngine/Orc/LLJIT.h>
+#include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
-#include "llvm/ExecutionEngine/ExecutionEngine.h"
-#include "llvm/ExecutionEngine/GenericValue.h"
-#include "llvm/ExecutionEngine/MCJIT.h"
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/Error.h>
+#include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
+#include <llvm/Transforms/Scalar/GVN.h>
+#include <llvm/Transforms/Scalar/Reassociate.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
 
 using namespace llvm;
+using namespace llvm::orc;
 
-// TODO: duplicated with decode
-static void print_escaped_string(FILE *f, const char *s) {
-  for (const uint8_t *p = (const uint8_t *)s; *p; p++) {
-    switch (*p) {
-    case '"':
-      fprintf(f, "\\\"");
-      break;
-    case '\\':
-      switch (p[1]) {
-      case '\n':
-        fprintf(f, "\\n");
-        p++;
-        break;
-      case '\r':
-        fprintf(f, "\\r");
-        p++;
-        break;
-      case '\t':
-        fprintf(f, "\\t");
-        p++;
-        break;
-      default:
-        fprintf(f, "\\\\");
-        break;
-      }
-      break;
-    default:
-      if (*p >= 0x20 && *p <= 0x7e) {
-        fputc(*p, f);
-      } else {
-        fprintf(f, "\\x%02x", *p);
-      }
-      break;
-    }
+static void optimize_module(Module &module) {
+  PassBuilder pass_builder;
+  LoopAnalysisManager loop_am;
+  FunctionAnalysisManager function_am;
+  CGSCCAnalysisManager cgscc_am;
+  ModuleAnalysisManager module_am;
+
+  pass_builder.registerModuleAnalyses(module_am);
+  pass_builder.registerCGSCCAnalyses(cgscc_am);
+  pass_builder.registerFunctionAnalyses(function_am);
+  pass_builder.registerLoopAnalyses(loop_am);
+  pass_builder.crossRegisterProxies(loop_am, function_am, cgscc_am, module_am);
+
+  FunctionPassManager function_pm;
+  function_pm.addPass(InstCombinePass());
+  function_pm.addPass(ReassociatePass());
+  function_pm.addPass(GVNPass());
+  function_pm.addPass(SimplifyCFGPass());
+
+  for (Function &function : module) {
+    if (!function.isDeclaration())
+      function_pm.run(function, function_am);
   }
 }
 
-template<typename ...Ts>
-Value* createBinop(uint8_t opcode, Type* ptrTy, IRBuilder<Ts...>& builder, Value* left, Value* right) {
-  switch (opcode) {
-  case OP_BINOP_ADD:
-    return builder.CreateAdd(left, right);
-  case OP_BINOP_SUB:
-    return builder.CreateSub(left, right);
-  case OP_BINOP_MUL:
-    return builder.CreateMul(left, right);
-  case OP_BINOP_DIV:
-    return builder.CreateSDiv(left, right);
-  case OP_BINOP_MOD:
-    return builder.CreateSRem(left, right);
-  case OP_BINOP_AND:
-    return builder.CreateAnd(left, right);
-  case OP_BINOP_OR: 
-    return builder.CreateOr(left, right);
-  }
-  CmpInst::Predicate predicate;
-  switch (opcode) {
-  case OP_BINOP_LT:
-    predicate = CmpInst::ICMP_SLT;
-    break;
-  case OP_BINOP_LE:
-    predicate = CmpInst::ICMP_SLE;
-    break;
-  case OP_BINOP_GT:
-    predicate = CmpInst::ICMP_SGT;
-    break;
-  case OP_BINOP_GE:
-    predicate = CmpInst::ICMP_SGE;
-    break;
-  case OP_BINOP_EQ:
-    predicate = CmpInst::ICMP_EQ;
-    break;
-  case OP_BINOP_NE:
-    predicate = CmpInst::ICMP_NE;
-    break;
-  default:
-    assert(false && "Invalid binop");
-  }
-  Value* cmp = builder.CreateICmp(predicate, left, right);
-  return builder.CreateZExt(cmp, ptrTy);
+static Value *stack_sp_address(Module &mod, IRBuilderBase &builder) {
+  auto *i8_ty = builder.getInt8Ty();
+  auto *ptr_ty = builder.getPtrTy();
+  auto *active = mod.getOrInsertGlobal("lama_active_stack", ptr_ty);
+  Value *stack = builder.CreateLoad(ptr_ty, active);
+  return builder.CreateConstGEP1_32(i8_ty, stack, offsetof(lama_stack, sp));
 }
 
-class BCtoIR {
-private:
-  const bytecode *bc;
-  FILE *f;
-  LLVMContext &context;
-  std::unique_ptr<Module> mod;
+Value *emit_frame_alloc(Module &mod, IRBuilderBase &builder, size_t slots) {
+  auto *ptr_ty = builder.getPtrTy();
+  Value *sp_addr = stack_sp_address(mod, builder);
+  Value *sp = builder.CreateLoad(ptr_ty, sp_addr);
+  if (slots == 0) {
+    return sp;
+  }
+  Value *frame = builder.CreateGEP(
+      builder.getInt8Ty(), sp,
+      ConstantInt::getSigned(builder.getIntPtrTy(mod.getDataLayout()),
+                             -(int64_t)(slots * sizeof(ptrt))));
+  builder.CreateStore(frame, sp_addr);
+  return frame;
+}
 
-  struct BBInfo {
-    BasicBlock* bb;
-    std::vector<Value*> stack;
-    std::vector<Value*> entryStack;  // phi nodes
-    bool visited = false;
-    std::vector<size_t> pred;
-  };
+BCtoIR::BCtoIR(const Program &prog, size_t unit_index, LLVMContext &context,
+               FunctionTable &function_table)
+    : prog{prog}, unit{prog.units[unit_index]}, bc{unit.bc}, context{context},
+      function_table{function_table} {
+  mod = std::make_unique<Module>("jit", context);
 
-public:
-  BCtoIR(const bytecode *bc, FILE *log, LLVMContext& context) 
-    : bc{bc}, f{log}, context{context} {
-    mod = std::make_unique<Module>("jit", context);
+  auto ptr_type = PointerType::get(context, 0);
+  globals_gv =
+      new GlobalVariable(*mod, ptr_type, false, GlobalValue::ExternalLinkage,
+                         nullptr, "lama_globals");
+  frame_gv =
+      new GlobalVariable(*mod, ptr_type, false, GlobalValue::ExternalLinkage,
+                         nullptr, "lama_frame");
+}
+
+BCtoIR::~BCtoIR() = default;
+
+GlobalVariable *BCtoIR::get_globals_gv() const { return globals_gv; }
+GlobalVariable *BCtoIR::get_frame_gv() const { return frame_gv; }
+
+std::unique_ptr<Module> BCtoIR::get_module() && { return std::move(mod); }
+
+void BCtoIR::configure_target(const Triple &triple, const DataLayout &dl) {
+  mod->setTargetTriple(triple);
+  mod->setDataLayout(dl);
+}
+
+BCtoIR::FunctionHeader
+BCtoIR::read_function_header(const ModuleUnit &u, size_t function_addr) const {
+  byte_reader reader;
+  reader_init(&reader, u.bc->code, u.bc->code_size);
+  reader_seek(&reader, function_addr);
+  Instr begin = read_instr(&reader);
+
+  if (!opcode_is_func_begin(begin.opcode)) {
+    fatal(u, "0x%.8zx: expected BEGIN at function entry\n", function_addr);
   }
 
-  std::unique_ptr<Module> getModule() && {
-    return std::move(mod);
+  return {begin.opcode, begin.operands[0], begin.operands[1]};
+}
+
+BCtoIR::FunctionHeader
+BCtoIR::read_function_header(size_t function_addr) const {
+  return read_function_header(unit, function_addr);
+}
+
+size_t BCtoIR::func_id(size_t local_offset) const {
+  return unit.code_base + local_offset;
+}
+
+size_t BCtoIR::cell_for(size_t func_id) {
+  return function_table.cell_for(func_id);
+}
+
+const char *BCtoIR::external_name(int32_t ref) const {
+  const char *name = bytecode_get_string(bc, -ref - 1);
+  if (!name) {
+    fatal(unit, "bad external reference %d\n", ref);
   }
+  return name;
+}
 
-  Function* buildFunction(size_t functionAddr) {
-    IRBuilder<> builder(context);
-    const auto &DL = mod->getDataLayout();
-    auto void_ = builder.getVoidTy();
-    auto prototype = FunctionType::get(void_, false);
-    auto func =
-        Function::Create(prototype, Function::ExternalLinkage, "fun" + std::to_string(functionAddr), mod.get());
-    std::unordered_map<size_t, BBInfo> bbInfo;
+size_t BCtoIR::resolve_global_slot(int32_t index) const {
+  if (index >= 0)
+    return unit.global_base + (size_t)index;
+  const char *name = external_name(index);
+  auto it = prog.globals.find(name);
+  if (it == prog.globals.end()) {
+    fatal(unit, "undefined external global '%s'\n", name);
+  }
+  return it->second;
+}
 
-    byte_reader reader;
-    reader_init(&reader, bc->code, bc->code_size);
-    reader_seek(&reader, functionAddr);
-    std::vector<size_t> queue;
-    auto ptrTy = builder.getIntPtrTy(DL);
+void BCtoIR::collect_basic_blocks(Function *func, byte_reader &reader,
+                                  std::unordered_map<size_t, BBInfo> &bb_info,
+                                  std::vector<size_t> &queue) {
+  lllama::log_debug("Checking BB\n");
+  bool end = false;
+  while (!end) {
+    size_t offset = reader_pos(&reader);
 
-    // TODO: allocate on stack
-    std::vector<GlobalVariable*> globals;
-    for (size_t i = 0; i < bc->globals_count; ++i) {
-      globals.push_back(
-          new GlobalVariable(
-              /*Module=*/*mod, 
-              /*Type=*/ptrTy,
-              /*isConstant=*/false,
-              /*Linkage=*/GlobalValue::PrivateLinkage,
-              /*Initializer=*/ConstantInt::get(ptrTy, 0),
-              /*Name=*/"global" + std::to_string(i)
-            )
-          );
+    lllama::log_debug("0x%.8x:\t", (unsigned int)offset);
+    Instr instr = read_instr(&reader);
+    if (lllama::debug_enabled()) {
+      print_instr(::lllama::log_stream(), &reader, bc, instr);
+    }
+    switch (instr.opcode) {
+    case OP_END:
+      end = true;
+      break;
+    case OP_JMP:
+    case OP_CJMP_Z:
+    case OP_CJMP_NZ: {
+      size_t pos = reader_pos(&reader);
+      bb_info[pos].bb = BasicBlock::Create(
+          context, std::string("bb") + std::to_string(bb_info.size()), func);
+      break;
+    }
+    case OP_BEGIN:
+    case OP_BEGIN_CLOSURE: {
+      func_nargs = instr.operands[0];
+      func_nlocals = instr.operands[1];
+      size_t pos = reader_pos(&reader);
+      entry_offset = pos;
+      bb_info[pos].bb = BasicBlock::Create(
+          context, std::string("bb") + std::to_string(bb_info.size()), func);
+      queue.push_back(pos);
+      break;
+    }
+    }
+    lllama::log_debug("\n");
+  }
+}
+
+Function *BCtoIR::build_function(size_t function_addr) {
+  func_nargs = 0;
+  func_nlocals = 0;
+  entry_offset = SIZE_MAX;
+  IRBuilder<> builder(context);
+  const auto &DL = mod->getDataLayout();
+  const auto ptr_ty = builder.getIntPtrTy(DL);
+  const auto stack_ptr_ty = builder.getPtrTy();
+  FunctionEmitter emit(*this, builder);
+
+  auto prototype = FunctionType::get(ptr_ty, false);
+  auto func = Function::Create(prototype, Function::ExternalLinkage,
+                               "fun" + std::to_string(func_id(function_addr)),
+                               mod.get());
+  BasicBlock *entry_bb = BasicBlock::Create(context, "entry", func);
+  Value *globals_ptr = nullptr;
+  Value *frame_ptr = nullptr;
+  std::unordered_map<size_t, BBInfo> bb_info;
+
+  byte_reader reader;
+  reader_init(&reader, bc->code, bc->code_size);
+  reader_seek(&reader, function_addr);
+  std::vector<size_t> queue;
+
+  collect_basic_blocks(func, reader, bb_info, queue);
+
+  lllama::log_debug("Building IR\n");
+  builder.SetInsertPoint(entry_bb);
+  if (entry_offset != SIZE_MAX) {
+    emit.start_frame();
+    frame_ptr = emit.alloc_frame(func_nlocals);
+    for (uint32_t i = 0; i < func_nlocals; ++i) {
+      builder.CreateStore(ConstantInt::get(ptr_ty, BOX(0)),
+                          builder.CreateConstGEP1_64(ptr_ty, frame_ptr, i));
+    }
+    builder.CreateStore(frame_ptr, frame_gv);
+    globals_ptr = builder.CreateLoad(stack_ptr_ty, globals_gv);
+    builder.CreateBr(emit.get_bb(bb_info, func, entry_offset));
+  } else {
+    fatal(unit, "no OP_BEGIN at 0x%.8zx\n", function_addr);
+  }
+  emit.set_entry_bb(entry_bb);
+  emit.set_frame(frame_ptr, globals_ptr);
+
+  while (!queue.empty()) {
+    size_t cur_offset = queue.back();
+    queue.pop_back();
+    BBInfo &cur_bb_info = bb_info[cur_offset];
+    if (cur_bb_info.visited)
+      continue;
+    cur_bb_info.visited = true;
+    builder.SetInsertPoint(cur_bb_info.bb);
+    emit.set_block(cur_bb_info);
+
+    lllama::log_debug("BB %s at 0x%.8x\n", cur_bb_info.bb->getName().data(),
+                      (unsigned int)cur_offset);
+    for (size_t i = 0; i < cur_bb_info.entry_stack.size(); ++i) {
+      cur_bb_info.entry_stack[i] = builder.CreatePHI(ptr_ty, 0);
+      cur_bb_info.stack.push_back(cur_bb_info.entry_stack[i]);
     }
 
-    fprintf(f, "Checking BB\n");
+    reader_seek(&reader, cur_offset);
     bool end = false;
-    while (!end) {
-      size_t offset = reader_pos(&reader);
-
-      fprintf(f, "0x%.8x:\t", (unsigned int)offset);
-      Instr instr = readInstr(&reader);
-      printInstr(f, &reader, bc, instr);
-      switch (instr.opcode) {
-      case OP_END:
-        end = true;
-        break;
-      case OP_JMP:
-      case OP_CJMP_Z:
-      case OP_CJMP_NZ: {
-        auto bb = BasicBlock::Create(context, std::string("bb") + std::to_string(bbInfo.size()), func);
-        auto pos = reader_pos(&reader);
-        auto& curBBInfo = bbInfo[pos];
-        curBBInfo.bb = bb;
-        break;
-      }
-      case OP_BEGIN: {
-        auto pos = reader_pos(&reader);
-        auto bb = BasicBlock::Create(context, std::string("bb") + std::to_string(bbInfo.size()), func);
-        auto& curBBInfo = bbInfo[pos];
-        curBBInfo.bb = bb;
-        queue.push_back(pos);
-        break;
-       }
-      case OP_BEGIN_CLOSURE:
-        // TODO
-        break;
-      }
-      fprintf(f, "\n");
-    }
-
-    fprintf(f, "Building IR\n");
-    while (!queue.empty()) {
-      size_t curOffset = queue.back();
-      queue.pop_back();
-      BBInfo &curBBInfo = bbInfo[curOffset];
-      if (curBBInfo.visited) {
-        continue;
-      }
-      curBBInfo.visited = true;
-      builder.SetInsertPoint(curBBInfo.bb);
-      fprintf(f, "BB %s at 0x%.8x\n", curBBInfo.bb->getName().data(), (unsigned int)curOffset);
-      for (size_t i = 0; i < curBBInfo.entryStack.size(); ++i) {
-        curBBInfo.entryStack[i] = builder.CreatePHI(ptrTy, 0);
-        curBBInfo.stack.push_back(curBBInfo.entryStack[i]);
-      }
-
-      reader_seek(&reader, curOffset);
-      bool end = false;
-      while (!end) {
-        size_t offset = reader_pos(&reader);
-        Instr instr = readInstr(&reader);
-        printInstr(f, &reader, bc, instr);
-        size_t nextOffset = reader_pos(&reader);
-
-        fprintf(f, "0x%.8x:\t", (unsigned int)offset);
-
-        switch (instr.opcode) {
-        case OP_BINOP_ADD:
-        case OP_BINOP_SUB:
-        case OP_BINOP_MUL:
-        case OP_BINOP_DIV:
-        case OP_BINOP_MOD:
-        case OP_BINOP_LT:
-        case OP_BINOP_LE:
-        case OP_BINOP_GT:
-        case OP_BINOP_GE:
-        case OP_BINOP_EQ:
-        case OP_BINOP_NE:
-        case OP_BINOP_AND:
-        case OP_BINOP_OR: {
-          // plain implementation, can be optimized 
-          auto right = curBBInfo.stack.back();
-          curBBInfo.stack.pop_back();
-          auto left = curBBInfo.stack.back();
-          curBBInfo.stack.pop_back();
-          auto one = ConstantInt::get(ptrTy, 1);
-          left = builder.CreateAShr(left, one);
-          right = builder.CreateAShr(right, one);
-          auto res = createBinop(instr.opcode, ptrTy, builder, left, right);
-          res = builder.CreateShl(res, one);
-          curBBInfo.stack.push_back(res);
-          break;
-        }
-
-        case OP_CONST: {
-          auto value = instr.operands[0];
-          auto val = ConstantInt::get(ptrTy, BOX(value));
-          curBBInfo.stack.push_back(val);
-          break;
-        }
-
-        case OP_STRING:
-        case OP_SEXP:
-          break;
-
-        case OP_END:
-          builder.CreateRetVoid();
-          end = true;
-          break;
-
-        case OP_STA:
-          break;
-
-        case OP_DROP:
-          curBBInfo.stack.pop_back();
-          break;
-
-        case OP_DUP:
-          curBBInfo.stack.push_back(curBBInfo.stack.back());
-          break;
-        case OP_SWAP:
-          std::swap(*(curBBInfo.stack.end() - 1), *(curBBInfo.stack.end() - 2));
-          break;
-        case OP_ELEM:
-          break;
-
-        case OP_JMP:
-        case OP_CJMP_Z:
-        case OP_CJMP_NZ: {
-          auto target = instr.operands[0];
-
-          if (instr.opcode != OP_JMP) {
-            auto operand = curBBInfo.stack.back();
-            curBBInfo.stack.pop_back();
-            queue.push_back(nextOffset);
-            bbInfo[nextOffset].pred.push_back(curOffset);
-            bbInfo[nextOffset].entryStack.resize(curBBInfo.stack.size());
-
-            auto cond = builder.CreateICmp(
-                instr.opcode == OP_CJMP_Z ? CmpInst::ICMP_EQ : CmpInst::ICMP_NE,
-                operand,
-                ConstantInt::get(ptrTy, BOX(0)));
-
-            builder.CreateCondBr(cond, bbInfo[target].bb, bbInfo[nextOffset].bb);
-          } else {
-            builder.CreateBr(bbInfo[target].bb);
-          }
-
-          queue.push_back(target);
-          bbInfo[target].pred.push_back(curOffset);
-          bbInfo[target].entryStack.resize(curBBInfo.stack.size());
-          end = true;
-          break;
-        }
-
-        case OP_LD_LOC:
-        case OP_LD_ARG:
-        case OP_LD_CLO:
-        case OP_ST_LOC:
-        case OP_ST_ARG:
-        case OP_ST_CLO:
-          break;
-
-        case OP_ST_GLO: {
-          auto gloNo = instr.operands[0];
-          builder.CreateStore(curBBInfo.stack.back(), globals[gloNo]);
-          break;
-        }
-
-        case OP_LD_GLO: {
-          auto gloNo = instr.operands[0];
-          auto val = builder.CreateLoad(ptrTy, globals[gloNo]);
-          curBBInfo.stack.push_back(val);
-          break;
-        }
-
-        case OP_BEGIN: {
-          break;
-        }
-
-        case OP_BEGIN_CLOSURE:
-          break;
-
-        case OP_CLOSURE: {
-          int32_t n = instr.operands[1];
-
-          for (int32_t i = 0; i < n; i++) {
-            uint8_t ref = reader_u8(&reader);
-            int32_t value = reader_i32(&reader);
-          }
-          break;
-        }
-
-        case OP_CALLC:
-        case OP_ARRAY:
-        case OP_LINE:
-          break; 
-        case OP_CALL: {
-          int32_t target = instr.operands[0];
-          if (target < 0) {
-            auto offset = -target - 1;
-            std::string_view name = bc->string_table + offset;
-            fprintf(f, "\nExternal func: %s", name.data());
-            Value* result = nullptr;
-            if (name == "read") {
-              auto extFunc = mod->getOrInsertFunction(name, ptrTy);
-              result = builder.CreateCall(extFunc);
-            }
-            if (name == "write") {
-              auto extFunc = mod->getOrInsertFunction(name, ptrTy, ptrTy);
-              Value *arg = curBBInfo.stack.back();
-              curBBInfo.stack.pop_back();
-              result = builder.CreateCall(extFunc, arg);
-            }
-            if (result) 
-              curBBInfo.stack.push_back(result);
-          }
-          break;
-        }
-
-        case OP_TAG:
-          break;
-
-        case OP_FAIL:
-        case OP_FAIL_KEEP:
-          break;
-
-        case OP_PATT_STR_CMP:
-        case OP_PATT_STRING:
-        case OP_PATT_ARRAY:
-        case OP_PATT_SEXP:
-        case OP_PATT_BOXED:
-        case OP_PATT_UNBOXED:
-        case OP_PATT_CLOSURE:
-          break;
-
-        case OP_BARRAY:
-        case OP_EOF:
-        default:
-          break;
-        }
-        fprintf(f, "\n");
-        fprintf(f, "stack size: %zu\n", curBBInfo.stack.size());
-      }
-    }
-    fprintf(f, "Resolving PHI\n");
-    for (auto& [curOffset, curBBInfo] : bbInfo) {
-      fprintf(f, "BB 0x%.8x with entry stack size %zu\n", (unsigned int)curOffset, curBBInfo.entryStack.size());
-      for (auto predBBOffset : curBBInfo.pred) {
-        fprintf(f, "Pred 0x%.8x with stack size %zu\n", (unsigned int)predBBOffset, bbInfo[predBBOffset].stack.size());
-        for (size_t i = 0; i < curBBInfo.entryStack.size(); ++i) {
-          auto phi = static_cast<PHINode*>(curBBInfo.entryStack[i]);
-          phi->addIncoming(bbInfo[predBBOffset].stack[i], bbInfo[predBBOffset].bb);
-        }
-      }
-    }
-    if (verifyModule(*mod, &errs())) {
-      errs() << "Module verification failed!\n";
-    }
-    mod->print(outs(), nullptr);
-    return func;
+    while (!end)
+      end = emit.build_instr(reader, bb_info, queue, func, cur_offset);
   }
+
+  // fill unvisited basic blocks to pass verify
+  for (auto &[offset, info] : bb_info) {
+    if (info.bb && !info.visited) {
+      builder.SetInsertPoint(info.bb);
+      builder.CreateUnreachable();
+    }
+  }
+
+  lllama::log_debug("Resolving PHI\n");
+
+  for (auto &[cur_offset, cur_bb_info] : bb_info) {
+    lllama::log_debug("BB 0x%.8x with entry stack size %zu\n",
+                      (unsigned int)cur_offset, cur_bb_info.entry_stack.size());
+    for (auto pred_bb_offset : cur_bb_info.pred) {
+      auto pred_info = bb_info[pred_bb_offset];
+      for (size_t i = 0; i < cur_bb_info.entry_stack.size(); ++i) {
+        auto phi = static_cast<PHINode *>(cur_bb_info.entry_stack[i]);
+        Value *incoming = pred_info.stack[i];
+        phi->addIncoming(incoming, pred_info.bb);
+      }
+    }
+  }
+  optimize_module(*mod);
+  if (verifyModule(*mod, &errs()))
+    errs() << "Module verification failed!\n";
+  if (lllama::debug_enabled()) {
+    mod->print(errs(), nullptr);
+    errs().flush();
+  }
+  return func;
+}
+
+static size_t max_function_cells(const Program &prog) {
+  size_t count = sizeof(builtin_functions) / sizeof(builtin_functions[0]);
+  for (const ModuleUnit &unit : prog.units) {
+    byte_reader reader;
+    reader_init(&reader, unit.bc->code, unit.bc->code_size);
+    while (reader_pos(&reader) < unit.bc->code_size) {
+      Instr instr = read_instr(&reader);
+      if (opcode_is_func_begin(instr.opcode))
+        ++count;
+    }
+  }
+  return count;
+}
+
+class FunctionRegistry : public FunctionTable {
+public:
+  FunctionRegistry(const Program &prog, LLJIT *jit)
+      : prog{prog}, jit{jit}, table(max_function_cells(prog)) {}
+
+  ptrt call(size_t func_id) {
+    auto fn = reinterpret_cast<CalleeFn>(get_address(func_id));
+    return fn();
+  }
+
+  uint64_t table_address() const {
+    // published to JIT as @lama_function_table
+    return reinterpret_cast<uint64_t>(table.data());
+  }
+
+  size_t cell_for(size_t func_id) override {
+    auto it = cell_index.find(func_id);
+    if (it != cell_index.end()) {
+      return it->second;
+    }
+
+    size_t cell = cell_func_id.size();
+    cell_index.emplace(func_id, cell);
+    cell_func_id.push_back(func_id);
+    table[cell] = initial_cell(func_id, cell);
+    return cell;
+  }
+
+  uint64_t resolve_cell(size_t cell) { return get_address(cell_func_id[cell]); }
+
+private:
+  using CalleeFn = ptrt (*)();
+
+  CalleeFn initial_cell(size_t func_id, size_t cell) {
+    auto it = addresses.find(func_id);
+    if (it != addresses.end()) {
+      return reinterpret_cast<CalleeFn>(it->second);
+    }
+    return reinterpret_cast<CalleeFn>(build_resolve_thunk(cell));
+  }
+
+  void patch_cell(size_t func_id, uint64_t address) {
+    auto it = cell_index.find(func_id);
+    if (it != cell_index.end())
+      table[it->second] = reinterpret_cast<CalleeFn>(address);
+  }
+
+  uint64_t get_address(size_t func_id) {
+    auto it = addresses.find(func_id);
+    if (it != addresses.end()) {
+      return it->second;
+    }
+
+    if (func_id >= BUILTIN_ID_BASE) {
+      uint64_t address = build_builtin_trampoline(func_id - BUILTIN_ID_BASE);
+      patch_cell(func_id, address);
+      return address;
+    }
+
+    size_t local_offset = 0;
+    size_t unit_index = prog.unit_index_for_code(func_id, &local_offset);
+    if (unit_index == SIZE_MAX) {
+      fatal("function id 0x%zx is not inside any loaded unit\n", func_id);
+    }
+
+    lllama::log_debug("\nCompiling function 0x%zx (%s + 0x%zx) on first call\n",
+                      func_id, prog.units[unit_index].name.c_str(),
+                      local_offset);
+
+    auto context = std::make_unique<LLVMContext>();
+    BCtoIR builder(prog, unit_index, *context, *this);
+    builder.configure_target(jit->getTargetTriple(), jit->getDataLayout());
+    Function *fn = builder.build_function(local_offset);
+    std::string name = fn->getName().str();
+
+    auto module = std::move(builder).get_module();
+    if (auto err = jit->addIRModule(
+            ThreadSafeModule(std::move(module), std::move(context)))) {
+      fatal("addIRModule: %s\n", toString(std::move(err)).c_str());
+    }
+
+    auto address_or_err = jit->lookup(name);
+    if (!address_or_err) {
+      fatal("lookup '%s': %s\n", name.c_str(),
+            toString(address_or_err.takeError()).c_str());
+    }
+
+    uint64_t address = address_or_err->getValue();
+    addresses.emplace(func_id, address);
+    patch_cell(func_id, address);
+    return address;
+  }
+
+  uint64_t build_resolve_thunk(size_t cell) {
+    auto context = std::make_unique<LLVMContext>();
+    auto mod =
+        std::make_unique<Module>("fnthunk." + std::to_string(cell), *context);
+    mod->setTargetTriple(jit->getTargetTriple());
+    mod->setDataLayout(jit->getDataLayout());
+
+    IRBuilder<> builder(*context);
+    const auto &DL = mod->getDataLayout();
+    auto val_ty = builder.getIntPtrTy(DL);
+    auto ptr_ty = builder.getPtrTy();
+
+    std::string name = "lama_fn_thunk_" + std::to_string(cell);
+    Function *thunk =
+        Function::Create(FunctionType::get(val_ty, false),
+                         Function::ExternalLinkage, name, mod.get());
+    BasicBlock *bb = BasicBlock::Create(*context, "entry", thunk);
+    builder.SetInsertPoint(bb);
+
+    auto resolve =
+        mod->getOrInsertFunction("lama_resolve_function", val_ty, val_ty);
+    Value *addr = builder.CreateCall(resolve, ConstantInt::get(val_ty, cell));
+    Value *fn = builder.CreateIntToPtr(addr, ptr_ty);
+    builder.CreateRet(builder.CreateCall(FunctionType::get(val_ty, false), fn));
+
+    if (verifyModule(*mod, &errs()))
+      fatal("resolve thunk verification failed for cell %zu\n", cell);
+
+    if (auto err = jit->addIRModule(
+            ThreadSafeModule(std::move(mod), std::move(context)))) {
+      fatal("addIRModule (resolve thunk %zu): %s\n", cell,
+            toString(std::move(err)).c_str());
+    }
+
+    auto address_or_err = jit->lookup(name);
+    if (!address_or_err) {
+      fatal("lookup '%s': %s\n", name.c_str(),
+            toString(address_or_err.takeError()).c_str());
+    }
+
+    return address_or_err->getValue();
+  }
+
+  uint64_t build_builtin_trampoline(size_t index) {
+    const BuiltinFunction &bi = builtin_functions[index];
+
+    auto context = std::make_unique<LLVMContext>();
+    auto module =
+        std::make_unique<Module>("builtin." + std::to_string(index), *context);
+    module->setTargetTriple(jit->getTargetTriple());
+    module->setDataLayout(jit->getDataLayout());
+
+    IRBuilder<> builder(*context);
+    const auto &DL = module->getDataLayout();
+    auto val_ty = builder.getIntPtrTy(DL);
+    auto ptr_ty = builder.getPtrTy();
+
+    std::string name = "builtin_" + std::to_string(index);
+    Function *fn =
+        Function::Create(FunctionType::get(val_ty, false),
+                         Function::ExternalLinkage, name, module.get());
+    BasicBlock *bb = BasicBlock::Create(*context, "entry", fn);
+    builder.SetInsertPoint(bb);
+
+    Value *frame = emit_frame_alloc(*module, builder, 0);
+
+    if (bi.safepoint) {
+      auto sync = module->getOrInsertFunction("lama_stack_sync_gc_active",
+                                              builder.getVoidTy());
+      builder.CreateCall(sync);
+    }
+
+    Value *result = nullptr;
+    if (bi.kind == BuiltinKind::ArgsArray) {
+      auto callee = module->getOrInsertFunction(bi.symbol, val_ty, ptr_ty);
+      result = builder.CreateCall(callee, frame);
+    } else {
+      std::vector<Type *> types(bi.arity, val_ty);
+      auto callee = module->getOrInsertFunction(
+          bi.symbol, FunctionType::get(val_ty, types, false));
+      std::vector<Value *> args;
+      for (uint8_t i = 0; i < bi.arity; ++i) {
+        args.push_back(builder.CreateLoad(
+            val_ty, builder.CreateConstGEP1_64(val_ty, frame, i)));
+      }
+      result = builder.CreateCall(callee, args);
+    }
+    builder.CreateRet(result);
+
+    optimize_module(*module);
+    if (verifyModule(*module, &errs())) {
+      fatal("builtin trampoline verification failed for %s\n", bi.name);
+    }
+
+    if (auto err = jit->addIRModule(
+            ThreadSafeModule(std::move(module), std::move(context)))) {
+      fatal("addIRModule (builtin %s): %s\n", bi.name,
+            toString(std::move(err)).c_str());
+    }
+
+    auto address_or_err = jit->lookup(name);
+    if (!address_or_err) {
+      fatal("lookup '%s': %s\n", name.c_str(),
+            toString(address_or_err.takeError()).c_str());
+    }
+
+    uint64_t address = address_or_err->getValue();
+    addresses.emplace(BUILTIN_ID_BASE + index, address);
+    return address;
+  }
+
+  const Program &prog;
+  LLJIT *jit;
+  std::unordered_map<size_t, uint64_t> addresses; // compile cache
+  std::unordered_map<size_t, size_t> cell_index;  // func_id -> cell
+  std::vector<size_t> cell_func_id;               // cell -> func_id
+  std::vector<CalleeFn> table;
 };
 
-aint read() {
-  aint x;
-  std::cin >> x;
-  return BOX(x);
+static FunctionRegistry *g_registry = nullptr;
+
+ptrt lama_resolve_function(size_t cell) {
+  return g_registry->resolve_cell(cell);
 }
 
-aint write(aint x) {
-  std::cout << UNBOX(x) << std::endl;
-  return BOX(0);
+static SymbolMap make_absolute_symbols(LLJIT &jit, uint64_t function_table) {
+  SymbolMap symbols;
+
+  auto add_function = [&](const char *name, auto *fn) {
+    symbols[jit.mangleAndIntern(name)] = ExecutorSymbolDef(
+        ExecutorAddr(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fn))),
+        JITSymbolFlags(JITSymbolFlags::Exported | JITSymbolFlags::Callable));
+  };
+  auto add_data = [&](const char *name, const void *addr) {
+    symbols[jit.mangleAndIntern(name)] = ExecutorSymbolDef(
+        ExecutorAddr(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(addr))),
+        JITSymbolFlags(JITSymbolFlags::Exported));
+  };
+
+  add_function("Lread", &Lread);
+  add_function("Lwrite", &Lwrite);
+  add_function("Llength", &Llength);
+  add_function("Belem", &Belem);
+  add_function("Bsta", &Bsta);
+  add_function("Barray", &Barray);
+  add_function("LtagHash", &LtagHash);
+  add_function("Bsexp", &Bsexp);
+  add_function("Bclosure", &Bclosure);
+  add_function("Bstring", &Bstring);
+  add_function("Lstring", &Lstring);
+  add_function("Btag", &Btag);
+  add_function("Barray_patt", &Barray_patt);
+  add_function("Bstring_patt", &Bstring_patt);
+  add_function("Bboxed_patt", &Bboxed_patt);
+  add_function("Bunboxed_patt", &Bunboxed_patt);
+  add_function("Barray_tag_patt", &Barray_tag_patt);
+  add_function("Bstring_tag_patt", &Bstring_tag_patt);
+  add_function("Bsexp_tag_patt", &Bsexp_tag_patt);
+  add_function("Bclosure_tag_patt", &Bclosure_tag_patt);
+  add_function("Bmatch_failure", &Bmatch_failure);
+  add_function("Bprintf", &Bprintf);
+  add_function("LmakeArray", &LmakeArray);
+  add_function("LmakeString", &LmakeString);
+  add_function("Lclone", &Lclone);
+  add_function("Li__Infix_4343", &Li__Infix_4343);
+  add_function("Lsubstring", &Lsubstring);
+  add_function("Lcompare", &Lcompare);
+  add_function("LflatCompare", &LflatCompare);
+  add_function("LcompareTags", &LcompareTags);
+  add_function("LkindOf", &LkindOf);
+  add_function("Lhash", &Lhash);
+  add_function("Lfst", &Lfst);
+  add_function("Lsnd", &Lsnd);
+  add_function("LmatchSubString", &LmatchSubString);
+  add_function("Lrandom", &Lrandom);
+  add_function("Ltime", &Ltime);
+  add_function("Lregexp", &Lregexp);
+  add_function("LregexpMatch", &LregexpMatch);
+  add_function("failure", &failure);
+  add_function("Bsprintf", &Bsprintf);
+  add_function("lama_resolve_function", &lama_resolve_function);
+  add_function("lama_stack_alloc_frame", &lama_stack_alloc_frame);
+  add_function("lama_stack_free_frame", &lama_stack_free_frame);
+  add_function("lama_stack_sync_gc_active", &lama_stack_sync_gc_active);
+
+  add_data("lama_globals", &lama_globals);
+  add_data("lama_frame", &lama_frame);
+  add_data("lama_active_stack", &lama_active_stack);
+
+  symbols[jit.mangleAndIntern("lama_function_table")] = ExecutorSymbolDef(
+      ExecutorAddr(function_table), JITSymbolFlags(JITSymbolFlags::Exported));
+
+  return symbols;
 }
 
-static void run(FILE *f, const bytecode *bc) {
-  LLVMContext context;
-  BCtoIR builder(bc, f, context);
-  auto mainFunc = builder.buildFunction(0);
-
-  LLVMInitializeNativeTarget();
-  LLVMInitializeNativeAsmPrinter();
-  LLVMLinkInMCJIT();
-
-  ExecutionEngine *ee = EngineBuilder(std::move(builder).getModule()).create();
-  ee->InstallLazyFunctionCreator([&](const std::string &fnName) -> void * {
-    // TODO: link with runtime instead
-    if (fnName == "write") {
-      return reinterpret_cast<void*>(write);
-    }
-    if (fnName == "read") {
-      return reinterpret_cast<void*>(read);
-    }
-    return nullptr;
-  });
-  ee->finalizeObject();
-
-  ArrayRef<GenericValue> noargs;
-  std::cout << "Run main\n";
-  GenericValue v = ee->runFunction(mainFunc, noargs);
+static bool read_entry_header(const ModuleUnit &unit, uint32_t *nargs) {
+  byte_reader reader;
+  reader_init(&reader, unit.bc->code, unit.bc->code_size);
+  reader_seek(&reader, 0);
+  Instr instr = read_instr(&reader);
+  if (instr.opcode != OP_BEGIN) {
+    fprintf(stderr, "%s: unit entry is not a BEGIN function\n",
+            unit.name.c_str());
+    return false;
+  }
+  *nargs = instr.operands[0];
+  return true;
 }
 
-void runBytecode(FILE *f, const bytecode *bc) {
-  bytecode_iterator pubs, imports;
-  public_symbol pub;
-  const char *import_name;
+static void run(const Program &prog) {
+  InitializeNativeTarget();
+  InitializeNativeTargetAsmPrinter();
 
-  fprintf(f, "Version:                               %d\n", bc->version);
-  fprintf(f, "Size of the string table (in bytes):   %zu\n",
-          bc->string_table_size);
-  fprintf(f, "Number of global variables:            %zu\n", bc->globals_count);
-  fprintf(f, "Number of imports:                     %zu\n", bc->imports_len);
-  fprintf(f, "Number of public symbols:              %zu\n", bc->pubs_len);
-  fprintf(f, "Code size:                             %zu\n", bc->code_size);
-  fprintf(f, "Imports:                               \n");
+  auto jit_builder = LLJITBuilder();
+  auto jit_or_err = jit_builder.create();
+  if (!jit_or_err) {
+    fprintf(stderr, "failed to create LLJIT: %s\n",
+            toString(jit_or_err.takeError()).c_str());
+    return;
+  }
+  std::unique_ptr<LLJIT> jit = std::move(*jit_or_err);
 
-  bytecode_imports_init(&imports, bc);
-  while (bytecode_imports_next(&imports, &import_name)) {
-    fprintf(f, "   %s\n", import_name);
+  FunctionRegistry registry(prog, jit.get());
+
+  if (auto err = jit->getMainJITDylib().define(absoluteSymbols(
+          make_absolute_symbols(*jit, registry.table_address())))) {
+    fprintf(stderr, "failed to define runtime symbols: %s\n",
+            toString(std::move(err)).c_str());
+    return;
   }
 
-  fprintf(f, "Public functions:                      \n");
+  auto dylib_generator = DynamicLibrarySearchGenerator::GetForCurrentProcess(
+      jit->getDataLayout().getGlobalPrefix());
+  if (!dylib_generator) {
+    fprintf(stderr, "failed to create dynamic symbol generator: %s\n",
+            toString(dylib_generator.takeError()).c_str());
+    return;
+  }
+  jit->getMainJITDylib().addGenerator(std::move(*dylib_generator));
 
-  bytecode_pubs_init(&pubs, bc);
-  while (bytecode_pubs_next(&pubs, &pub)) {
-    if (pub.flag == PUB_FLAG_FUNCTION) {
-      fprintf(f, "   0x%.8x: %s\n", (unsigned int)pub.code_offset, pub.name);
+  lama_stack stack;
+  if (lama_stack_init(&stack, prog.total_globals) != 0) {
+    return;
+  }
+  lama_stack_activate(&stack);
+
+  lama_globals = stack.globals;
+  lama_frame = nullptr;
+  g_registry = &registry;
+
+  lllama::log_debug("Stack: %zu globals across %zu units\n", prog.total_globals,
+                    prog.units.size());
+  lllama::log_debug("Run main\n");
+
+  for (const ModuleUnit &unit : prog.units) {
+    uint32_t nargs = 0;
+    if (!read_entry_header(unit, &nargs)) {
+      break;
     }
-  }
 
-  fprintf(f, "Public globals:                        \n");
-
-  bytecode_pubs_init(&pubs, bc);
-  while (bytecode_pubs_next(&pubs, &pub)) {
-    if (pub.flag == PUB_FLAG_GLOBAL) {
-      fprintf(f, "   0x%.8x: %s\n", (unsigned int)pub.code_offset, pub.name);
+    ptrt *args = lama_stack_push_frame(&stack, nargs);
+    if (!args) {
+      fprintf(stderr, "stack overflow: entry of '%s' needs %u slots\n",
+              unit.name.c_str(), nargs);
+      break;
     }
+
+    lllama::log_debug("Running unit '%s' (0x%zx)\n", unit.name.c_str(),
+                      unit.code_base);
+    registry.call(unit.code_base);
+    lama_stack_pop_frame(&stack, nargs);
   }
 
-  fprintf(f, "Code:\n");
-  run(f, bc);
+  g_registry = nullptr;
+  lama_stack_free(&stack);
+}
+
+void run_program(const Program &prog) {
+  lllama::log_debug("Modules:                               %zu\n",
+                    prog.units.size());
+  lllama::log_debug("Number of global variables:            %zu\n",
+                    prog.total_globals);
+  for (const ModuleUnit &unit : prog.units) {
+    lllama::log_debug("   %-32s code 0x%.8zx, globals %zu\n", unit.name.c_str(),
+                      unit.code_base, unit.bc->globals_count);
+  }
+  lllama::log_debug("Code:\n");
+  run(prog);
 }
