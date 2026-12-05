@@ -1,0 +1,6 @@
+import Math;
+
+write (add (2, 3));
+write (bump ());
+write (bump ());
+write (counter)

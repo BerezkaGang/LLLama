@@ -1,0 +1,2 @@
+import C;
+public fun twice (x) { inc (inc (x)) }

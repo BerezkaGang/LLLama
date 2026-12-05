@@ -1,0 +1,5 @@
+case "abc" of
+  "a" -> 1
+  | "b" -> 2
+esac;
+write (1)

@@ -1,0 +1,3 @@
+public counter = 0;
+public fun add (x, y) { x + y }
+public fun bump () { counter := counter + 1; counter }

@@ -1,0 +1,18 @@
+import Calc;
+import Ops;
+
+fun apply2 (f, x, y) { f (x, y) }
+fun apply1 (f, x) { f (x) }
+
+var f = makeAdder (7);
+var i = 0, junk;
+for i := 0, i < 500, i := i + 1 do
+  junk := i.string
+od;
+
+write (f (5));
+write (compose (makeAdder (100), makeAdder (10)) (1));
+write (apply2 (add, 2, 3));
+write (apply2 (compare, 1, 1));
+write (apply2 (compare, 1, 2));
+write (apply1 (fst, [7, 8]))

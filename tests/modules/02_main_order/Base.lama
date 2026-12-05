@@ -1,0 +1,2 @@
+public fun baseValue () { 1 }
+write (baseValue ())

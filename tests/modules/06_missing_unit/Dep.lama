@@ -1,0 +1,1 @@
+public fun inc (x) { x + 1 }

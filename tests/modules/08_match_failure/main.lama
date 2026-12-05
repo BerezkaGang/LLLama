@@ -1,0 +1,5 @@
+case 3 of
+  1 -> 10
+  | 2 -> 20
+esac;
+write (1)

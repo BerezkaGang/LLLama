@@ -1,0 +1,9 @@
+var a, b;
+a := read();
+b := read();
+write (a && b);
+write (a !! b);
+write (0 && b);
+write (a !! 0);
+write (1 && 0);
+write (1 !! 0)

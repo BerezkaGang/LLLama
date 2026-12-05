@@ -1,0 +1,2 @@
+import Dep;
+write (inc (1))

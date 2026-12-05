@@ -1,0 +1,3 @@
+import A;
+write (four (0));
+write (fact (5))

@@ -1,0 +1,2 @@
+public fun makeAdder (n) { fun (x) { x + n } }
+public fun compose (f, g) { fun (x) { f (g (x)) } }

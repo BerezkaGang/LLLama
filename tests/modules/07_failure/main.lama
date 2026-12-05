@@ -1,0 +1,3 @@
+write (1);
+failure ("boom %d\n", 7);
+write (2)

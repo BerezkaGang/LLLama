@@ -1,0 +1,8 @@
+fun f (x) {
+  case x of
+    1 -> 10
+    | 2 -> 20
+  esac
+}
+write (f (1));
+write (f (3))
