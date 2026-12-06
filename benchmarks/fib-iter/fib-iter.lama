@@ -1,0 +1,22 @@
+var n, reps, j, result;
+
+fun fib (n) {
+  var a, b, t, i;
+  a := 1;
+  b := 1;
+  for i := 2, i <= n, i := i + 1 do
+    t := a + b;
+    a := b;
+    b := t
+  od;
+  b
+}
+
+n := read ();
+reps := read ();
+
+for j := 1, j <= reps, j := j + 1 do
+  result := fib (n)
+od;
+
+write (result)

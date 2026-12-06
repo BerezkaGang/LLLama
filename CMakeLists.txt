@@ -123,32 +123,28 @@ add_custom_target(module_tests
   COMMENT "Building and running LLLama module tests"
   VERBATIM)
 
-set(LAMA_VM_EXE "${LAMA_SRC_DIR}/virtual_machine/lama.exe"
-    CACHE FILEPATH "Reference Lama VM used by the benchmarks target")
-set(BENCHMARK_RUNS 3 CACHE STRING
-    "Timed runs per engine for the benchmarks target")
+set(LAMA_VM_EXE "" CACHE FILEPATH
+    "Reference Lama VM used by the benchmarks target")
 
-if(NOT EXISTS "${LAMA_VM_EXE}")
-  message(WARNING
-    "Reference Lama VM not found at ${LAMA_VM_EXE}; "
-    "build it first (make -C ${LAMA_SRC_DIR}/virtual_machine) "
-    "to run the benchmarks target")
+if(NOT "${LAMA_VM_EXE}" STREQUAL "")
+  set(BENCHMARK_RUNS 3 CACHE STRING
+      "Timed runs per engine for the benchmarks target")
+
+  add_custom_target(benchmarks
+    COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/benchmarks/run_benchmarks.py
+            --lamac ${LAMA_DRIVER_EXE}
+            --runtime ${LAMA_RUNTIME_SRC_DIR}
+            --include ${LAMA_STDLIB_X64_DIR}
+            --app $<TARGET_FILE:lllamaApp>
+            --vm ${LAMA_VM_EXE}
+            --runs ${BENCHMARK_RUNS}
+            --build-dir ${CMAKE_BINARY_DIR}/benchmarks
+    DEPENDS lllamaApp
+    USES_TERMINAL
+    COMMENT "Benchmarking lllamaApp against lama.exe"
+    VERBATIM)
 endif()
-
-add_custom_target(benchmarks
-  COMMAND ${Python3_EXECUTABLE}
-          ${PROJECT_SOURCE_DIR}/benchmarks/run_benchmarks.py
-          --lamac ${LAMA_DRIVER_EXE}
-          --runtime ${LAMA_RUNTIME_SRC_DIR}
-          --include ${LAMA_STDLIB_X64_DIR}
-          --app $<TARGET_FILE:lllamaApp>
-          --vm ${LAMA_VM_EXE}
-          --runs ${BENCHMARK_RUNS}
-          --build-dir ${CMAKE_BINARY_DIR}/benchmarks
-  DEPENDS lllamaApp
-  USES_TERMINAL
-  COMMENT "Benchmarking lllamaApp against lama.exe"
-  VERBATIM)
 
 # All suites: `cmake --build <dir> --target test`
 add_custom_target(test DEPENDS regression regression_long module_tests)
