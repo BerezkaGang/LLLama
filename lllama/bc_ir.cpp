@@ -120,7 +120,11 @@ GlobalVariable *BCtoIR::get_frame_gv() const { return frame_gv; }
 std::unique_ptr<Module> BCtoIR::get_module() && { return std::move(mod); }
 
 void BCtoIR::configure_target(const Triple &triple, const DataLayout &dl) {
+#if LLVM_VERSION_MAJOR >= 21
   mod->setTargetTriple(triple);
+#else
+  mod->setTargetTriple(triple.str());
+#endif
   mod->setDataLayout(dl);
 }
 
@@ -421,7 +425,12 @@ private:
     auto context = std::make_unique<LLVMContext>();
     auto mod =
         std::make_unique<Module>("fnthunk." + std::to_string(cell), *context);
-    mod->setTargetTriple(jit->getTargetTriple());
+    auto& triple = jit->getTargetTriple();
+#if LLVM_VERSION_MAJOR >= 21
+    mod->setTargetTriple(triple);
+#else
+    mod->setTargetTriple(triple.str());
+#endif
     mod->setDataLayout(jit->getDataLayout());
 
     IRBuilder<> builder(*context);
@@ -466,7 +475,12 @@ private:
     auto context = std::make_unique<LLVMContext>();
     auto module =
         std::make_unique<Module>("builtin." + std::to_string(index), *context);
-    module->setTargetTriple(jit->getTargetTriple());
+    auto& triple = jit->getTargetTriple();
+#if LLVM_VERSION_MAJOR >= 21
+    module->setTargetTriple(triple);
+#else
+    module->setTargetTriple(triple.str());
+#endif
     module->setDataLayout(jit->getDataLayout());
 
     IRBuilder<> builder(*context);
