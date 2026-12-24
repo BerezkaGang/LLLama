@@ -58,6 +58,15 @@ add_subdirectory(lllama)
 add_subdirectory(app)
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(VENV "${CMAKE_BINARY_DIR}/venv")
+set(PROJECT_PYTHON "${VENV}/bin/python")
+add_custom_command(
+  OUTPUT "${VENV}/pyvenv.cfg"
+  COMMAND "${Python3_EXECUTABLE}" -m venv --without-pip "${VENV}"
+  DEPENDS "${Python3_EXECUTABLE}"
+  COMMENT "Creating the project Python environment"
+  VERBATIM)
+add_custom_target(venv DEPENDS "${VENV}/pyvenv.cfg")
 
 set(LAMA_DRIVER_EXE "${LAMA_SRC_DIR}/_build/default/src/Driver.exe"
     CACHE FILEPATH "Lama compiler used to build the tests")
@@ -86,39 +95,39 @@ set(RUN_TEST_ARGS
   --workers ${TEST_WORKERS})
 
 add_custom_target(regression
-  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/run_tests.py
+  COMMAND "${PROJECT_PYTHON}" ${PROJECT_SOURCE_DIR}/run_tests.py
           regression
           --tests ${LAMA_REGRESSION_DIR}
           --out ${CMAKE_BINARY_DIR}/regression
           ${RUN_TEST_ARGS}
-  DEPENDS lllamaApp
+  DEPENDS lllamaApp venv
   USES_TERMINAL
   COMMENT "Building and running Lama regression tests"
   VERBATIM)
 
 add_custom_target(regression_long
-  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/run_tests.py
+  COMMAND "${PROJECT_PYTHON}" ${PROJECT_SOURCE_DIR}/run_tests.py
           long
           --tests ${LAMA_REGRESSION_LONG_DIR}/deep-expressions
           --out ${CMAKE_BINARY_DIR}/regression-long-deep
           ${RUN_TEST_ARGS}
-  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/run_tests.py
+  COMMAND "${PROJECT_PYTHON}" ${PROJECT_SOURCE_DIR}/run_tests.py
           long
           --tests ${LAMA_REGRESSION_LONG_DIR}/expressions
           --out ${CMAKE_BINARY_DIR}/regression-long-expr
           ${RUN_TEST_ARGS}
-  DEPENDS lllamaApp
+  DEPENDS lllamaApp venv
   USES_TERMINAL
   COMMENT "Building and running Lama regression_long tests"
   VERBATIM)
 
 add_custom_target(module_tests
-  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/run_tests.py
+  COMMAND "${PROJECT_PYTHON}" ${PROJECT_SOURCE_DIR}/run_tests.py
           modules
           --tests ${PROJECT_SOURCE_DIR}/tests/modules
           --out ${CMAKE_BINARY_DIR}/module-tests
           ${RUN_TEST_ARGS}
-  DEPENDS lllamaApp
+  DEPENDS lllamaApp venv
   USES_TERMINAL
   COMMENT "Building and running LLLama module tests"
   VERBATIM)
@@ -129,7 +138,7 @@ set(BENCHMARK_RUNS 3 CACHE STRING
     "Timed runs per engine for the benchmark targets")
 
 set(BENCHMARK_VM_EXE "${LAMA_VM_EXE}")
-set(BENCHMARK_DEPS lllamaApp)
+set(BENCHMARK_DEPS lllamaApp venv)
 if(NOT BENCHMARK_VM_EXE)
   set(LAMA_VM_SRC_DIR "${LAMA_SRC_DIR}/virtual_machine")
   set(LAMA_VM_BUILD_DIR "${CMAKE_BINARY_DIR}/lama-reference")
@@ -159,7 +168,7 @@ if(NOT BENCHMARK_VM_EXE)
 endif()
 
 set(BENCHMARK_COMMAND
-    "${Python3_EXECUTABLE}"
+    "${PROJECT_PYTHON}"
     "${PROJECT_SOURCE_DIR}/benchmarks/run_benchmarks.py"
     --lamac "${LAMA_DRIVER_EXE}"
     --runtime "${LAMA_RUNTIME_SRC_DIR}"
@@ -177,14 +186,24 @@ add_custom_target(benchmarks
   COMMENT "Benchmarking lllamaApp against lama.exe and writing benchmark-results.json"
   VERBATIM)
 
+set(CHART_SETUP "${PROJECT_SOURCE_DIR}/benchmarks/install_matplotlib.cmake")
+add_custom_command(
+  OUTPUT "${VENV}/.matplotlib"
+  COMMAND "${CMAKE_COMMAND}" "-DVENV=${VENV}" -P "${CHART_SETUP}"
+  COMMAND "${CMAKE_COMMAND}" -E touch "${VENV}/.matplotlib"
+  DEPENDS venv "${VENV}/pyvenv.cfg" "${CHART_SETUP}"
+  COMMENT "Installing Matplotlib for benchmark charts"
+  VERBATIM)
+add_custom_target(benchmark_charts_deps DEPENDS "${VENV}/.matplotlib")
+
 set(BENCHMARK_COMPARISON_HTML "${PROJECT_SOURCE_DIR}/build/benchmark-comparison.html")
 add_custom_target(compare_benchmarks
-  COMMAND "${Python3_EXECUTABLE}"
+  COMMAND "${PROJECT_PYTHON}"
           "${PROJECT_SOURCE_DIR}/benchmarks/compare_benchmarks.py"
           "${CMAKE_BINARY_DIR}/benchmark-results.json"
           --output "${BENCHMARK_COMPARISON_HTML}"
   COMMAND "${CMAKE_COMMAND}" -E echo "Wrote ${BENCHMARK_COMPARISON_HTML}"
-  DEPENDS benchmarks
+  DEPENDS benchmarks benchmark_charts_deps
   USES_TERMINAL
   COMMENT "Generating the LLLama and Lama VM runtime comparison chart"
   VERBATIM)

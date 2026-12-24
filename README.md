@@ -49,16 +49,6 @@ To run the benchmarks and compare `lllamaApp` against the reference Lama VM in a
 cmake --build build --target compare_benchmarks
 ```
 
-The Matplotlib chart shows speedup as the Lama VM median runtime divided by the `lllamaApp` median runtime. Every Lama VM bar is normalized to 1.00×, and a dashed line marks that baseline. The report also includes both median runtimes in milliseconds. The chart is saved alongside the HTML as a 300 DPI PNG and a vector SVG, both named `benchmark-comparison`.
-
-Install `matplotlib` in the Python environment used by CMake. For a virtual environment, configure CMake with `-DPython3_EXECUTABLE=/path/to/venv/bin/python`. The JSON stays in the selected CMake build directory. The HTML is always written to `build/benchmark-comparison.html` in the LLLama checkout, even when running from an external CMake build directory.
-
-To visualize an existing benchmark report without rerunning the suite:
-
-```bash
-python3 benchmarks/compare_benchmarks.py build/benchmark-results.json
-```
-
 The suite includes eight Lama workloads inspired by [Embench IoT](https://github.com/embench/embench-iot). Each uses its own deterministic inputs and reports a checksum for the LLLama and reference VM comparison. The timings are for these Lama workloads.
 
 | Benchmark | Workload | Default checksum |
