@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 
 import argparse
+import json
+import math
 import os
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -33,7 +36,7 @@ def parse_args():
     parser.add_argument("--warmup", type=int, default=1,
                         help="warm-up runs per engine (default: 1)")
     parser.add_argument("--timeout", type=float, default=600.0,
-                        help="timeout of a single run in seconds "
+                        help="timeout per subprocess in seconds "
                              "(default: 600)")
     parser.add_argument("--lamac", type=Path,
                         default=lama_src / "_build/default/src/Driver.exe",
@@ -53,6 +56,8 @@ def parse_args():
                         default=REPO_ROOT / "build/benchmarks",
                         help="where to put compiled bytecode "
                              "(default: %(default)s)")
+    parser.add_argument("--output", type=Path, metavar="FILE",
+                        help="write JSON to FILE (default: standard output)")
     args = parser.parse_args()
     if args.include is None:
         args.include = [default_include] if default_include.is_dir() else []
@@ -60,148 +65,187 @@ def parse_args():
         parser.error("--runs must be at least 1")
     if args.warmup < 0:
         parser.error("--warmup must not be negative")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be a positive finite number")
+    for key in ("lamac", "runtime", "app", "vm", "build_dir"):
+        setattr(args, key, getattr(args, key).resolve())
+    args.include = [path.resolve() for path in args.include]
     return args
 
 
-def require(path, what):
-    if not path.exists():
-        sys.exit("error: %s not found at %s" % (what, path))
+class BenchmarkError(Exception):
+    def __init__(self, kind, message, **details):
+        super().__init__(message)
+        self.details = {"kind": kind, "message": message, **details}
+
+
+def as_text(data):
+    return (data or b"").decode("utf-8", errors="replace")
 
 
 def find_benchmarks(name):
-    if name:
-        path = BENCH_DIR / name
-        if not path.is_dir():
-            sys.exit("error: no benchmark named '%s' in %s"
-                     % (name, BENCH_DIR))
-        dirs = [path]
-    else:
-        dirs = sorted(p for p in BENCH_DIR.iterdir()
-                      if p.is_dir() and not p.name.startswith("."))
-
     benchmarks = []
-    for directory in dirs:
-        sources = sorted(directory.glob("*.lama"))
-        if not sources:
+    for directory in sorted(BENCH_DIR.iterdir()):
+        if not directory.is_dir() or directory.name.startswith("."):
             continue
+        if name is not None and directory.name != name:
+            continue
+        sources = list(directory.glob("*.lama"))
         if len(sources) > 1:
-            sys.exit("error: %s contains more than one .lama file" % directory)
-        benchmarks.append((directory.name, sources[0]))
-
+            raise BenchmarkError("configuration", f"Multiple sources in {directory}")
+        if sources:
+            benchmarks.append((directory.name, sources[0]))
     if not benchmarks:
-        sys.exit("error: no benchmarks found in %s" % BENCH_DIR)
+        message = f"Unknown benchmark {name!r}" if name else f"No benchmarks in {BENCH_DIR}"
+        raise BenchmarkError("configuration", message)
     return benchmarks
 
 
-def compile_benchmark(args, src, out_dir):
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [str(args.lamac), "-runtime", str(args.runtime)]
-    for include in args.include:
-        cmd += ["-I", str(include)]
-    cmd += ["-b", str(src.resolve())]
-
-    result = subprocess.run(cmd, cwd=str(out_dir), capture_output=True,
-                            text=True)
-    if result.returncode != 0:
-        sys.exit("error: failed to compile %s:\n%s%s"
-                 % (src, result.stdout, result.stderr))
-
-    bc = out_dir / (src.stem + ".bc")
-    if not bc.exists():
-        sys.exit("error: %s did not produce %s" % (args.lamac, bc))
-    return bc
-
-
-def run_engine(args, engine, bc, stdin_data, cwd):
-    cmd = [str(engine)]
-    for include in args.include:
-        cmd += ["-I", str(include)]
-    cmd.append(str(bc))
-
+def run_command(command, cwd, timeout, input_data=None):
     start = time.perf_counter()
     try:
-        result = subprocess.run(cmd, cwd=str(cwd), input=stdin_data,
-                                capture_output=True, text=True,
-                                timeout=args.timeout)
-    except subprocess.TimeoutExpired:
-        sys.exit("error: %s timed out after %.0f s on %s"
-                 % (engine, args.timeout, bc))
+        result = subprocess.run(command, cwd=cwd, input=input_data,
+                                capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise BenchmarkError("timeout", f"Timed out after {timeout:g} seconds",
+                             stdout=as_text(error.stdout), stderr=as_text(error.stderr)) from error
+    except OSError as error:
+        raise BenchmarkError("launch", str(error)) from error
     elapsed = time.perf_counter() - start
-
     if result.returncode != 0:
-        sys.exit("error: %s failed on %s (exit %d):\n%s%s"
-                 % (engine, bc, result.returncode,
-                    result.stdout, result.stderr))
-    return result.stdout, elapsed
+        raise BenchmarkError("exit", f"Process exited with status {result.returncode}",
+                             returncode=result.returncode, stdout=as_text(result.stdout),
+                             stderr=as_text(result.stderr))
+    return result, elapsed
 
 
-def run_benchmark(args, name, src):
-    out_dir = args.build_dir / name
-    bc = compile_benchmark(args, src, out_dir)
+def compile_benchmark(args, source, directory, include_flags):
+    command = [args.lamac, "-runtime", args.runtime, *include_flags, "-b", source]
+    result, _ = run_command(command, directory, args.timeout)
+    bytecode = directory / (source.stem + ".bc")
+    if not bytecode.is_file():
+        raise BenchmarkError("missing_bytecode", f"Compiler did not produce {bytecode.name}",
+                             stdout=as_text(result.stdout), stderr=as_text(result.stderr))
+    return bytecode
 
-    input_file = src.with_suffix(".input")
-    stdin_data = input_file.read_text() if input_file.exists() else ""
 
-    engines = [("lllamaApp", args.app), ("lama.exe", args.vm)]
-    results = {}
-    for label, engine in engines:
-        for _ in range(args.warmup):
-            run_engine(args, engine, bc, stdin_data, out_dir)
-        output = None
-        times = []
-        for _ in range(args.runs):
-            output, elapsed = run_engine(args, engine, bc, stdin_data, out_dir)
-            times.append(elapsed)
-        results[label] = (output, times)
+def run_engine(args, command, directory, input_data):
+    samples = []
+    stdout_values = {}
+    result = {"samples_seconds": samples}
+    try:
+        for phase, count in (("warmup", args.warmup), ("timed", args.runs)):
+            for run in range(1, count + 1):
+                process, elapsed = run_command(command, directory, args.timeout, input_data)
+                stdout_values[process.stdout] = as_text(process.stdout)
+                if phase == "timed":
+                    samples.append(elapsed)
+    except BenchmarkError as error:
+        result["error"] = {**error.details, "phase": phase, "run": run}
 
-    outputs = [output for output, _ in results.values()]
-    match = all(output == outputs[0] for output in outputs)
+    result["stdout_values"] = list(stdout_values.values())
+    result["best_seconds"] = min(samples) if samples else None
+    result["median_seconds"] = statistics.median(samples) if samples else None
+    return result, stdout_values.keys()
 
-    print("== %s" % name)
-    if input_file.exists():
-        print("   input:   %s" % stdin_data.strip().replace("\n", " "))
-    print("   output:  %s" % results["lllamaApp"][0].strip())
-    for label, _ in engines:
-        times = results[label][1]
-        print("   %-9s best %.3f s, median %.3f s (%d runs)"
-              % (label + ":", min(times), statistics.median(times),
-                 len(times)))
 
-    app_best = min(results["lllamaApp"][1])
-    vm_best = min(results["lama.exe"][1])
-    ratio = app_best / vm_best
-    if ratio >= 1.0:
-        print("   lllamaApp is %.2fx slower than lama.exe" % ratio)
-    else:
-        print("   lllamaApp is %.2fx faster than lama.exe" % (1.0 / ratio))
+def run_benchmark(args, name, source, include_flags):
+    result = {
+        "name": name,
+        "source": str(source.relative_to(REPO_ROOT)),
+        "input": None,
+        "status": "error",
+        "output_match": None,
+        "engines": {},
+        "median_speedup_vs_vm": None,
+    }
+    phase = "prepare"
+    try:
+        input_file = source.with_suffix(".input")
+        input_data = input_file.read_bytes() if input_file.exists() else b""
+        result["input"] = as_text(input_data)
+        out_dir = args.build_dir / name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # Compile and run in a fresh directory, even when reusing the build directory.
+        with tempfile.TemporaryDirectory(prefix=".run-", dir=out_dir) as work_dir:
+            directory = Path(work_dir)
+            phase = "compile"
+            bytecode = compile_benchmark(args, source, directory, include_flags)
+            phase = "run"
+            outputs = set()
+            for label, executable in (("lllama", args.app), ("lama_vm", args.vm)):
+                command = [executable, *include_flags, bytecode]
+                engine, stdout_values = run_engine(args, command, directory, input_data)
+                result["engines"][label] = engine
+                outputs.update(stdout_values)
+            phase = "publish"
+            bytecode.replace(out_dir / bytecode.name)
+    except BenchmarkError as error:
+        result["error"] = {**error.details, "phase": phase}
+        return result
+    except OSError as error:
+        result["error"] = {"kind": "io", "message": str(error), "phase": phase}
+        return result
 
-    if not match:
-        print("   MISMATCH between engine outputs!")
-        print("     lllamaApp: %r" % results["lllamaApp"][0])
-        print("     lama.exe:  %r" % results["lama.exe"][0])
-    print()
-    return match
+    engines = result["engines"]
+    if any("error" in engine for engine in engines.values()):
+        return result
+    result["output_match"] = len(outputs) == 1
+    result["status"] = "ok" if result["output_match"] else "mismatch"
+    if result["output_match"]:
+        result["median_speedup_vs_vm"] = (engines["lama_vm"]["median_seconds"]
+                                          / engines["lllama"]["median_seconds"])
+    return result
+
+
+def write_report(report, output):
+    document = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    if output is None:
+        sys.stdout.write(document)
+        return
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".benchmark-report-", dir=output.parent) as directory:
+        temp = Path(directory) / output.name
+        temp.write_text(document, encoding="utf-8")
+        temp.replace(output)
 
 
 def main():
     args = parse_args()
-    require(args.lamac, "Lama compiler")
-    require(args.runtime, "Lama runtime directory")
-    require(args.app, "LLLama executable (build the project first)")
-    require(args.vm, "reference Lama VM (build it in <Lama>/virtual_machine)")
+    report = {
+        "schema_version": 1,
+        "status": "error",
+        "config": {
+            "runs": args.runs,
+            "warmup": args.warmup,
+            "timeout_seconds": args.timeout,
+            "lamac": str(args.lamac),
+            "runtime": str(args.runtime),
+            "include": [str(path) for path in args.include],
+            "engines": {"lllama": str(args.app), "lama_vm": str(args.vm)},
+        },
+        "benchmarks": [],
+    }
+    try:
+        for path in (args.lamac, args.runtime, args.app, args.vm):
+            if not path.exists():
+                raise BenchmarkError("configuration", f"Path not found: {path}")
+        include_flags = [flag for path in args.include for flag in ("-I", path)]
+        report["benchmarks"] = [run_benchmark(args, name, source, include_flags)
+                                for name, source in find_benchmarks(args.benchmark)]
+        if all(result["status"] == "ok" for result in report["benchmarks"]):
+            report["status"] = "ok"
+    except BenchmarkError as error:
+        report["error"] = error.details
+    except OSError as error:
+        report["error"] = {"kind": "io", "message": str(error)}
 
-    benchmarks = find_benchmarks(args.benchmark)
-
-    print("LLLama benchmarks")
-    print("  lllamaApp: %s" % args.app)
-    print("  lama.exe:  %s" % args.vm)
-    print("  lamac:     %s" % args.lamac)
-    print()
-
-    ok = True
-    for name, src in benchmarks:
-        ok = run_benchmark(args, name, src) and ok
-    return 0 if ok else 1
+    try:
+        write_report(report, args.output)
+    except OSError as error:
+        print(f"Cannot write benchmark report: {error}", file=sys.stderr)
+        return 1
+    return 0 if report["status"] == "ok" else 1
 
 
 if __name__ == "__main__":

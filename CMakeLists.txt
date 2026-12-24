@@ -124,27 +124,70 @@ add_custom_target(module_tests
   VERBATIM)
 
 set(LAMA_VM_EXE "" CACHE FILEPATH
-    "Reference Lama VM used by the benchmarks target")
+    "Optional override for the automatically built reference Lama VM")
+set(BENCHMARK_RUNS 3 CACHE STRING
+    "Timed runs per engine for the benchmark targets")
 
-if(NOT "${LAMA_VM_EXE}" STREQUAL "")
-  set(BENCHMARK_RUNS 3 CACHE STRING
-      "Timed runs per engine for the benchmarks target")
-
-  add_custom_target(benchmarks
-    COMMAND ${Python3_EXECUTABLE}
-            ${PROJECT_SOURCE_DIR}/benchmarks/run_benchmarks.py
-            --lamac ${LAMA_DRIVER_EXE}
-            --runtime ${LAMA_RUNTIME_SRC_DIR}
-            --include ${LAMA_STDLIB_X64_DIR}
-            --app $<TARGET_FILE:lllamaApp>
-            --vm ${LAMA_VM_EXE}
-            --runs ${BENCHMARK_RUNS}
-            --build-dir ${CMAKE_BINARY_DIR}/benchmarks
-    DEPENDS lllamaApp
-    USES_TERMINAL
-    COMMENT "Benchmarking lllamaApp against lama.exe"
+set(BENCHMARK_VM_EXE "${LAMA_VM_EXE}")
+set(BENCHMARK_DEPS lllamaApp)
+if(NOT BENCHMARK_VM_EXE)
+  set(LAMA_VM_SRC_DIR "${LAMA_SRC_DIR}/virtual_machine")
+  set(LAMA_VM_BUILD_DIR "${CMAKE_BINARY_DIR}/lama-reference")
+  set(BENCHMARK_VM_EXE "${LAMA_VM_BUILD_DIR}/virtual_machine/lama.exe")
+  file(GLOB LAMA_VM_SOURCES CONFIGURE_DEPENDS
+       "${LAMA_VM_SRC_DIR}/*.c" "${LAMA_VM_SRC_DIR}/*.h")
+  add_custom_command(
+    OUTPUT "${BENCHMARK_VM_EXE}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory
+            "${LAMA_VM_BUILD_DIR}/virtual_machine" "${LAMA_VM_BUILD_DIR}/runtime"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            ${LAMA_VM_SOURCES} "${LAMA_VM_SRC_DIR}/Makefile"
+            "${LAMA_VM_BUILD_DIR}/virtual_machine"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            ${LAMA_RUNTIME_DEP_PATHS} "${LAMA_RUNTIME_ARCHIVE}"
+            "${LAMA_VM_BUILD_DIR}/runtime"
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${LAMA_VM_BUILD_DIR}/virtual_machine/.vm-build"
+    COMMAND make -C "${LAMA_VM_BUILD_DIR}/virtual_machine"
+            "CC=${CMAKE_C_COMPILER}" RUNTIME_LIB=../runtime/runtime.a
+    DEPENDS ${LAMA_VM_SOURCES} "${LAMA_VM_SRC_DIR}/Makefile"
+            ${LAMA_RUNTIME_DEP_PATHS} "${LAMA_RUNTIME_ARCHIVE}"
+    COMMENT "Building the reference Lama VM"
     VERBATIM)
+  add_custom_target(lama_reference_vm DEPENDS "${BENCHMARK_VM_EXE}")
+  add_dependencies(lama_reference_vm lama_runtime_build)
+  list(APPEND BENCHMARK_DEPS lama_reference_vm)
 endif()
+
+set(BENCHMARK_COMMAND
+    "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/benchmarks/run_benchmarks.py"
+    --lamac "${LAMA_DRIVER_EXE}"
+    --runtime "${LAMA_RUNTIME_SRC_DIR}"
+    --include "${LAMA_STDLIB_X64_DIR}"
+    --vm "${BENCHMARK_VM_EXE}"
+    --runs "${BENCHMARK_RUNS}"
+    --build-dir "${CMAKE_BINARY_DIR}/benchmarks")
+
+add_custom_target(benchmarks
+  COMMAND ${BENCHMARK_COMMAND}
+          --app $<TARGET_FILE:lllamaApp>
+          --output "${CMAKE_BINARY_DIR}/benchmark-results.json"
+  DEPENDS ${BENCHMARK_DEPS}
+  USES_TERMINAL
+  COMMENT "Benchmarking lllamaApp against lama.exe and writing benchmark-results.json"
+  VERBATIM)
+
+set(BENCHMARK_COMPARISON_HTML "${PROJECT_SOURCE_DIR}/build/benchmark-comparison.html")
+add_custom_target(compare_benchmarks
+  COMMAND "${Python3_EXECUTABLE}"
+          "${PROJECT_SOURCE_DIR}/benchmarks/compare_benchmarks.py"
+          "${CMAKE_BINARY_DIR}/benchmark-results.json"
+          --output "${BENCHMARK_COMPARISON_HTML}"
+  COMMAND "${CMAKE_COMMAND}" -E echo "Wrote ${BENCHMARK_COMPARISON_HTML}"
+  DEPENDS benchmarks
+  USES_TERMINAL
+  COMMENT "Generating the LLLama and Lama VM runtime comparison chart"
+  VERBATIM)
 
 # All suites: `cmake --build <dir> --target test`
 add_custom_target(test DEPENDS regression regression_long module_tests)

@@ -1,0 +1,34 @@
+-- Fixed-point FIR filtering inspired by the FIR kernel in Embench IoT's EDN.
+fun signal (length, seed) {
+  var values = makeArray (length);
+  for var i; i := 0, i < length, i := i + 1 do
+    seed := (seed * 139 + 47) % 65521;
+    values[i] := seed % 32768 - 16384
+  od;
+  values
+}
+
+fun filter (samples, coefficients, output, taps, count) {
+  for var i; i := 0, i < count, i := i + 1 do
+    var sum = 0;
+    for var j; j := 0, j < taps, j := j + 1 do
+      sum := sum + samples[i + j] * coefficients[j]
+    od;
+    -- Q15 scaling rounds negative values down, as an arithmetic shift would.
+    output[i] := if sum < 0 then (sum - 32767) / 32768 else sum / 32768 fi
+  od
+}
+
+var count = read (), taps = read (), repetitions = read ();
+var samples = signal (count + taps - 1, 23);
+var coefficients = signal (taps, 101);
+var output = makeArray (count), checksum = 0;
+
+for var run; run := 0, run < repetitions, run := run + 1 do
+  filter (samples, coefficients, output, taps, count)
+od;
+
+for var i; i := 0, i < count, i := i + 1 do
+  checksum := checksum + (i + 1) * output[i]
+od;
+write (checksum)

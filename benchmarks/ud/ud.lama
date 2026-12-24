@@ -1,0 +1,69 @@
+-- Integer linear-system solving inspired by Embench IoT's ud.
+fun matrix (size) {
+  var rows = makeArray (size);
+  for var i; i := 0, i < size, i := i + 1 do
+    rows[i] := makeArray (size + 1)
+  od;
+  rows
+}
+
+fun system (size) {
+  var rows = matrix (size);
+  -- Construct A = L * U with unit diagonal L and nonzero pivots in U.
+  for var i; i := 0, i < size, i := i + 1 do
+    var row = rows[i], rhs = 0;
+    for var j; j := 0, j < size, j := j + 1 do
+      var last = if i < j then i else j fi, entry = 0;
+      for var k; k := 0, k <= last, k := k + 1 do
+        var lower = if k == i then 1 else (3 * i + k) % 5 - 2 fi;
+        var upper = if k == j then 5 + j % 4 else (j + 2 * k) % 7 - 3 fi;
+        entry := entry + lower * upper
+      od;
+      row[j] := entry;
+      rhs := rhs + entry * (j % 7 - 3)
+    od;
+    row[size] := rhs
+  od;
+  rows
+}
+
+fun solve (source, work, solution, size) {
+  for var i; i := 0, i < size, i := i + 1 do
+    var sourceRow = source[i], row = work[i];
+    for var j; j := 0, j <= size, j := j + 1 do
+      row[j] := sourceRow[j]
+    od
+  od;
+
+  for var k; k := 0, k < size - 1, k := k + 1 do
+    var pivotRow = work[k];
+    var pivot = pivotRow[k];
+    for var i; i := k + 1, i < size, i := i + 1 do
+      var row = work[i];
+      var multiplier = row[k] / pivot;
+      for var j; j := k + 1, j <= size, j := j + 1 do
+        row[j] := row[j] - multiplier * pivotRow[j]
+      od
+    od
+  od;
+
+  for var i; i := size - 1, i >= 0, i := i - 1 do
+    var row = work[i];
+    var rhs = row[size];
+    for var j; j := i + 1, j < size, j := j + 1 do
+      rhs := rhs - row[j] * solution[j]
+    od;
+    solution[i] := rhs / row[i]
+  od
+}
+
+var size = read (), repetitions = read ();
+var source = system (size), work = matrix (size), solution = makeArray (size);
+var checksum = 0;
+for var run; run := 0, run < repetitions, run := run + 1 do
+  solve (source, work, solution, size);
+  for var i; i := 0, i < size, i := i + 1 do
+    checksum := checksum + (i + 1) * solution[i]
+  od
+od;
+write (checksum)

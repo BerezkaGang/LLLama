@@ -1,0 +1,49 @@
+-- Integer matrix multiplication inspired by Embench IoT's matmult-int.
+fun matrix (size) {
+  var rows = makeArray (size);
+  for var i; i := 0, i < size, i := i + 1 do
+    rows[i] := makeArray (size)
+  od;
+  rows
+}
+
+fun fill (rows, size, seed) {
+  for var i; i := 0, i < size, i := i + 1 do
+    var row = rows[i];
+    for var j; j := 0, j < size, j := j + 1 do
+      seed := (seed * 37 + 23) % 257;
+      row[j] := seed - 128
+    od
+  od
+}
+
+fun multiply (left, right, product, size) {
+  for var i; i := 0, i < size, i := i + 1 do
+    var leftRow = left[i], productRow = product[i];
+    for var j; j := 0, j < size, j := j + 1 do
+      var sum = 0;
+      for var k; k := 0, k < size, k := k + 1 do
+        sum := sum + leftRow[k] * right[k][j]
+      od;
+      productRow[j] := sum
+    od
+  od
+}
+
+var size = read (), repetitions = read ();
+var left = matrix (size), right = matrix (size), product = matrix (size);
+var checksum = 0;
+
+fill (left, size, 17);
+fill (right, size, 193);
+for var run; run := 0, run < repetitions, run := run + 1 do
+  multiply (left, right, product, size)
+od;
+
+for var i; i := 0, i < size, i := i + 1 do
+  var row = product[i];
+  for var j; j := 0, j < size, j := j + 1 do
+    checksum := checksum + (1 + i * size + j) * row[j]
+  od
+od;
+write (checksum)

@@ -1,0 +1,50 @@
+-- Linear archive filename lookup inspired by Embench IoT's tarfind.
+fun filename (id) {
+  var prefix = "logs/run-", suffix = ".txt";
+  var name = makeString (prefix.length + 3 + suffix.length);
+  var start = prefix.length;
+  for var i; i := 0, i < start, i := i + 1 do
+    name[i] := prefix[i]
+  od;
+  name[start] := 'a' + id / 676 % 26;
+  name[start + 1] := 'a' + id / 26 % 26;
+  name[start + 2] := 'a' + id % 26;
+  for var i; i := 0, i < suffix.length, i := i + 1 do
+    name[start + 3 + i] := suffix[i]
+  od;
+  name
+}
+
+fun sameName (left, right) {
+  var nameLength = left.length, i = 0;
+  var matches = nameLength == right.length;
+  while matches && i < nameLength do
+    matches := left[i] == right[i];
+    i := i + 1
+  od;
+  matches
+}
+
+fun find (entries, size, query) {
+  var i = 0, result = 0;
+  while i < size && result == 0 do
+    if sameName (entries[i], query) then result := i + 1 else skip fi;
+    i := i + 1
+  od;
+  result
+}
+
+var repetitions = read (), size = 96, checksum = 0;
+var entries = makeArray (size);
+var queries = [filename (3), filename (45), filename (79), filename (95), filename (150)];
+
+for var i; i := 0, i < size, i := i + 1 do
+  entries[i] := filename (i)
+od;
+
+for var run; run := 0, run < repetitions, run := run + 1 do
+  for var i; i := 0, i < queries.length, i := i + 1 do
+    checksum := checksum + find (entries, size, queries[i])
+  od
+od;
+write (checksum)
