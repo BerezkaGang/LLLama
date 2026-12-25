@@ -1,0 +1,39 @@
+-- Integer statistical reductions inspired by Embench IoT's st.
+fun samples (count, seed) {
+  var values = makeArray (count);
+  for var i; i := 0, i < count, i := i + 1 do
+    seed := (421 * seed + 37) % 65521;
+    values[i] := seed % 2048 - 1024
+  od;
+  values
+}
+
+fun moments (left, right, count) {
+  var sumLeft = 0, sumRight = 0;
+  var squaresLeft = 0, squaresRight = 0, products = 0;
+  var squareCount = count * count;
+  var meanLeft, meanRight, varianceLeft, varianceRight, covariance;
+  for var i; i := 0, i < count, i := i + 1 do
+    var x = left[i], y = right[i];
+    sumLeft := sumLeft + x;
+    sumRight := sumRight + y;
+    squaresLeft := squaresLeft + x * x;
+    squaresRight := squaresRight + y * y;
+    products := products + x * y
+  od;
+
+  -- Scale before dividing to keep three decimal places in the integer results.
+  meanLeft := 1000 * sumLeft / count;
+  meanRight := 1000 * sumRight / count;
+  varianceLeft := 1000 * (count * squaresLeft - sumLeft * sumLeft) / squareCount;
+  varianceRight := 1000 * (count * squaresRight - sumRight * sumRight) / squareCount;
+  covariance := 1000 * (count * products - sumLeft * sumRight) / squareCount;
+  meanLeft + 3 * meanRight + 5 * varianceLeft + 7 * varianceRight + 11 * covariance
+}
+
+var count = read (), repetitions = read ();
+var left = samples (count, 19), right = samples (count, 103), checksum = 0;
+for var run; run := 0, run < repetitions, run := run + 1 do
+  checksum := checksum + moments (left, right, count)
+od;
+write (checksum)

@@ -1,0 +1,36 @@
+-- Window-lift state transitions inspired by Embench IoT's statemate.
+fun simulate (events, repetitions) {
+  -- Motor states are stopped (0), opening (1), and closing (2).
+  var position = 0, direction = 0, checksum = 0;
+  for var run; run := 0, run < repetitions, run := run + 1 do
+    for var i; i := 0, i < events.length, i := i + 1 do
+      case events[i] of
+        Open -> direction := 1
+      | Close -> direction := 2
+      | Stop -> direction := 0
+      | Obstacle -> if direction == 2 then direction := 1 else skip fi
+      | Tick -> skip
+      esac;
+
+      if direction == 1 then position := position + 1
+      elif direction == 2 then position := position - 1
+      else skip fi;
+      if position <= 0 then
+        position := 0;
+        direction := 0
+      elif position >= 8 then
+        position := 8;
+        direction := 0
+      else skip fi;
+
+      checksum := checksum + 3 * position + direction
+    od
+  od;
+  checksum
+}
+
+var repetitions = read ();
+var events = [Open, Tick, Tick, Stop, Tick, Close, Obstacle, Tick,
+              Open, Tick, Tick, Tick, Tick, Tick, Close, Tick,
+              Tick, Tick, Stop, Tick, Close, Tick, Tick, Tick];
+write (simulate (events, repetitions))

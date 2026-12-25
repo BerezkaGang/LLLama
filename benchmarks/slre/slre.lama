@@ -1,0 +1,46 @@
+-- Backtracking over regular expression tokens inspired by Embench IoT's slre.
+-- Each token contains the inclusive character range and repetition bounds.
+-- An upper repetition bound of zero consumes up to the end of the subject.
+fun matchFrom (pattern, tokenIndex, subject, cursor, end) {
+  if tokenIndex == pattern.length then cursor == end
+  else
+    var token = pattern[tokenIndex];
+    var low = token[0], high = token[1], minimum = token[2], maximum = token[3];
+    var count = 0, inRange = true, matched = false;
+    while cursor + count < end && inRange && (maximum == 0 !! count < maximum) do
+      var ch = subject[cursor + count];
+      inRange := low <= ch && ch <= high;
+      if inRange then count := count + 1 else skip fi
+    od;
+    while count >= minimum && matched == 0 do
+      matched := matchFrom (pattern, tokenIndex + 1, subject, cursor + count, end);
+      count := count - 1
+    od;
+    matched
+  fi
+}
+
+var repetitions = read (), checksum = 0;
+-- Full-string patterns id=[0-9]+[0-9], log:.*!, and log:.*[?].
+var patterns = [[['i', 'i', 1, 1], ['d', 'd', 1, 1], ['=', '=', 1, 1],
+                 ['0', '9', 1, 0], ['0', '9', 1, 1]],
+                [['l', 'l', 1, 1], ['o', 'o', 1, 1], ['g', 'g', 1, 1],
+                 [':', ':', 1, 1], [32, 126, 0, 0], ['!', '!', 1, 1]],
+                [['l', 'l', 1, 1], ['o', 'o', 1, 1], ['g', 'g', 1, 1],
+                 [':', ':', 1, 1], [32, 126, 0, 0], ['?', '?', 1, 1]]];
+var subjects = ["id=05", "id=7", "id=410902", "id=23x", "id=",
+                "log:boot completed!", "log:no terminator", "log:ready?",
+                "log:!", "log:failed! retry", "note:ignored", "log:are you sure?"];
+var subjectCount = subjects.length, patternCount = patterns.length;
+for var run; run := 0, run < repetitions, run := run + 1 do
+  for var i; i := 0, i < subjectCount, i := i + 1 do
+    var subject = subjects[i];
+    var end = subject.length;
+    for var j; j := 0, j < patternCount, j := j + 1 do
+      if matchFrom (patterns[j], 0, subject, 0, end) then
+        checksum := checksum + (i + 1) * (j + 1)
+      else skip fi
+    od
+  od
+od;
+write (checksum)

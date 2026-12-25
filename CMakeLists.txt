@@ -58,6 +58,15 @@ add_subdirectory(lllama)
 add_subdirectory(app)
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(VENV "${CMAKE_BINARY_DIR}/venv")
+set(PROJECT_PYTHON "${VENV}/bin/python")
+add_custom_command(
+  OUTPUT "${VENV}/pyvenv.cfg"
+  COMMAND "${Python3_EXECUTABLE}" -m venv --without-pip "${VENV}"
+  DEPENDS "${Python3_EXECUTABLE}"
+  COMMENT "Creating the project Python environment"
+  VERBATIM)
+add_custom_target(venv DEPENDS "${VENV}/pyvenv.cfg")
 
 set(LAMA_DRIVER_EXE "${LAMA_SRC_DIR}/_build/default/src/Driver.exe"
     CACHE FILEPATH "Lama compiler used to build the tests")
@@ -86,65 +95,44 @@ set(RUN_TEST_ARGS
   --workers ${TEST_WORKERS})
 
 add_custom_target(regression
-  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/run_tests.py
+  COMMAND "${PROJECT_PYTHON}" ${PROJECT_SOURCE_DIR}/run_tests.py
           regression
           --tests ${LAMA_REGRESSION_DIR}
           --out ${CMAKE_BINARY_DIR}/regression
           ${RUN_TEST_ARGS}
-  DEPENDS lllamaApp
+  DEPENDS lllamaApp venv
   USES_TERMINAL
   COMMENT "Building and running Lama regression tests"
   VERBATIM)
 
 add_custom_target(regression_long
-  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/run_tests.py
+  COMMAND "${PROJECT_PYTHON}" ${PROJECT_SOURCE_DIR}/run_tests.py
           long
           --tests ${LAMA_REGRESSION_LONG_DIR}/deep-expressions
           --out ${CMAKE_BINARY_DIR}/regression-long-deep
           ${RUN_TEST_ARGS}
-  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/run_tests.py
+  COMMAND "${PROJECT_PYTHON}" ${PROJECT_SOURCE_DIR}/run_tests.py
           long
           --tests ${LAMA_REGRESSION_LONG_DIR}/expressions
           --out ${CMAKE_BINARY_DIR}/regression-long-expr
           ${RUN_TEST_ARGS}
-  DEPENDS lllamaApp
+  DEPENDS lllamaApp venv
   USES_TERMINAL
   COMMENT "Building and running Lama regression_long tests"
   VERBATIM)
 
 add_custom_target(module_tests
-  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/run_tests.py
+  COMMAND "${PROJECT_PYTHON}" ${PROJECT_SOURCE_DIR}/run_tests.py
           modules
           --tests ${PROJECT_SOURCE_DIR}/tests/modules
           --out ${CMAKE_BINARY_DIR}/module-tests
           ${RUN_TEST_ARGS}
-  DEPENDS lllamaApp
+  DEPENDS lllamaApp venv
   USES_TERMINAL
   COMMENT "Building and running LLLama module tests"
   VERBATIM)
 
-set(LAMA_VM_EXE "" CACHE FILEPATH
-    "Reference Lama VM used by the benchmarks target")
-
-if(NOT "${LAMA_VM_EXE}" STREQUAL "")
-  set(BENCHMARK_RUNS 3 CACHE STRING
-      "Timed runs per engine for the benchmarks target")
-
-  add_custom_target(benchmarks
-    COMMAND ${Python3_EXECUTABLE}
-            ${PROJECT_SOURCE_DIR}/benchmarks/run_benchmarks.py
-            --lamac ${LAMA_DRIVER_EXE}
-            --runtime ${LAMA_RUNTIME_SRC_DIR}
-            --include ${LAMA_STDLIB_X64_DIR}
-            --app $<TARGET_FILE:lllamaApp>
-            --vm ${LAMA_VM_EXE}
-            --runs ${BENCHMARK_RUNS}
-            --build-dir ${CMAKE_BINARY_DIR}/benchmarks
-    DEPENDS lllamaApp
-    USES_TERMINAL
-    COMMENT "Benchmarking lllamaApp against lama.exe"
-    VERBATIM)
-endif()
+add_subdirectory(benchmarks)
 
 # All suites: `cmake --build <dir> --target test`
 add_custom_target(test DEPENDS regression regression_long module_tests)

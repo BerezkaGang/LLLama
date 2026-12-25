@@ -1,0 +1,109 @@
+-- Huffman coding inspired by Embench IoT's huffbench.
+fun minimumIndex (weights, count) {
+  var best = count, bestWeight = 0;
+  for var i; i := 0, i < count, i := i + 1 do
+    var weight = weights[i];
+    if weight > 0 && (bestWeight == 0 !! weight < bestWeight) then
+      best := i;
+      bestWeight := weight
+    else skip fi
+  od;
+  best
+}
+
+fun buildTree (message, count, alphabet, weights, left, right) {
+  for var i; i := 0, i < alphabet, i := i + 1 do
+    weights[i] := 0
+  od;
+  for var i; i := 0, i < count, i := i + 1 do
+    var symbol = message[i];
+    weights[symbol] := weights[symbol] + 1
+  od;
+  for var node; node := alphabet, node < 2 * alphabet - 1, node := node + 1 do
+    var first = minimumIndex (weights, node), second;
+    var weight = weights[first];
+    weights[first] := 0;
+    second := minimumIndex (weights, node);
+    left[node] := first;
+    right[node] := second;
+    weights[node] := weight + weights[second];
+    weights[second] := 0
+  od;
+  2 * alphabet - 2
+}
+
+fun assignCodes (node, alphabet, left, right, codes, widths, code, width) {
+  if node < alphabet then
+    codes[node] := code;
+    widths[node] := width
+  else
+    assignCodes (left[node], alphabet, left, right, codes, widths, 2 * code, width + 1);
+    assignCodes (right[node], alphabet, left, right, codes, widths, 2 * code + 1, width + 1)
+  fi
+}
+
+fun encode (message, count, codes, widths, powers, packed) {
+  var accumulated = 0, used = 0, bytes = 0, bits = 0;
+  for var i; i := 0, i < count, i := i + 1 do
+    var symbol = message[i];
+    var width = widths[symbol], code = codes[symbol];
+    bits := bits + width;
+    for var bit; bit := width - 1, bit >= 0, bit := bit - 1 do
+      accumulated := 2 * accumulated + code / powers[bit] % 2;
+      used := used + 1;
+      if used == 8 then
+        packed[bytes] := accumulated;
+        bytes := bytes + 1;
+        accumulated := 0;
+        used := 0
+      else skip fi
+    od
+  od;
+  if used > 0 then packed[bytes] := accumulated * powers[8 - used] else skip fi;
+  bits
+}
+
+fun decode (packed, bits, root, alphabet, left, right, powers) {
+  var node = root, count = 0, checksum = 0;
+  for var position; position := 0, position < bits, position := position + 1 do
+    var bit = packed[position / 8] / powers[7 - position % 8] % 2;
+    node := if bit == 0 then left[node] else right[node] fi;
+    if node < alphabet then
+      count := count + 1;
+      checksum := checksum + count * (node + 1);
+      node := root
+    else skip fi
+  od;
+  checksum
+}
+
+var repetitions = read (), count = 1024, alphabet = 8;
+var message = makeArray (count), seed = 113, checksum = 0;
+var weights = makeArray (2 * alphabet - 1);
+var left = makeArray (2 * alphabet - 1), right = makeArray (2 * alphabet - 1);
+var codes = makeArray (alphabet), widths = makeArray (alphabet);
+var powers = [1, 2, 4, 8, 16, 32, 64, 128];
+var packed = makeArray ((count * (alphabet - 1) + 7) / 8);
+
+-- Seed every symbol once, then generate a skewed histogram.
+for var i; i := 0, i < alphabet, i := i + 1 do
+  message[i] := i
+od;
+for var i; i := alphabet, i < count, i := i + 1 do
+  var value, symbol = 0;
+  seed := (seed * 73 + 29) % 4093;
+  value := seed % 128;
+  while value > 0 do
+    symbol := symbol + 1;
+    value := value / 2
+  od;
+  message[i] := symbol
+od;
+
+for var run; run := 0, run < repetitions, run := run + 1 do
+  var root = buildTree (message, count, alphabet, weights, left, right), bits;
+  assignCodes (root, alphabet, left, right, codes, widths, 0, 0);
+  bits := encode (message, count, codes, widths, powers, packed);
+  checksum := checksum + bits + decode (packed, bits, root, alphabet, left, right, powers)
+od;
+write (checksum)
