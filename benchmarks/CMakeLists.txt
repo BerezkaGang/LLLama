@@ -39,7 +39,7 @@ add_custom_target(benchmarks
   COMMENT "Benchmarking lllamaApp against the Lama VM"
   VERBATIM)
 
-set(CHART_SETUP "${CMAKE_CURRENT_SOURCE_DIR}/install_matplotlib.cmake")
+set(CHART_SETUP "${PROJECT_SOURCE_DIR}/third-party/install_matplotlib.cmake")
 add_custom_command(
   OUTPUT "${VENV}/.matplotlib"
   COMMAND "${CMAKE_COMMAND}" "-DVENV=${VENV}" -P "${CHART_SETUP}"
