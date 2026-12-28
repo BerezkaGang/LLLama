@@ -13,6 +13,7 @@ add_library(lllamaLib STATIC
     log.cpp 
     stack.c 
     modules.cpp 
+    fixnum_pass.cpp
     function_emitter.cpp)
 target_include_directories(lllamaLib
     PUBLIC ${PROJECT_SOURCE_DIR}/include

@@ -14,16 +14,11 @@ using namespace llvm;
 using namespace llvm::PatternMatch;
 
 namespace {
-
-// Query the original graph before removing any tags. In particular, the
-// backedge of phi(odd seed, (counter | 1) + even step) is visibly odd then.
 bool isTagged(Value *value, const DataLayout &layout) {
   if (auto *call = dyn_cast<CallInst>(value)) {
     if (auto *callee = call->getCalledFunction())
       return callee->getName() == "Lread" || callee->getName() == "Llength";
   }
-  // KnownBits can lose the low bit when it treats a PHI as a recurrence.
-  // Inspect each incoming value independently, without assuming the PHI odd.
   if (auto *phi = dyn_cast<PHINode>(value))
     return llvm::all_of(phi->incoming_values(), [&](Value *incoming) {
       return computeKnownBits(incoming, layout).One[0];
@@ -31,9 +26,6 @@ bool isTagged(Value *value, const DataLayout &layout) {
   return computeKnownBits(value, layout).One[0];
 }
 
-// Signed comparison of decoded values orders pairs {2n, 2n+1}. With
-// x < y, an odd x alone is enough to prevent a false tie-break. With
-// x <= y the corresponding operand is y. Reverse these for > and >=.
 bool compareTagged(ICmpInst &cmp, const DataLayout &layout,
                    DenseMap<Value *, Value *> &normalized) {
   Value *x, *y;
@@ -52,8 +44,6 @@ bool compareTagged(ICmpInst &cmp, const DataLayout &layout,
       (left && (pred == ICmpInst::ICMP_SLT || pred == ICmpInst::ICMP_SGE)) ||
       (right && (pred == ICmpInst::ICMP_SGT || pred == ICmpInst::ICMP_SLE));
   if (!direct) {
-    // Normalize at the original shift, so an invariant bound stays outside
-    // the loop. Avoid trading an in-loop shift for another in-loop operation.
     Value *&bound = left ? y : x;
     auto *shift = cast<Instruction>(cmp.getOperand(left ? 1 : 0));
     if (shift->getParent() == cmp.getParent())
@@ -71,8 +61,6 @@ bool compareTagged(ICmpInst &cmp, const DataLayout &layout,
 Value *simplifyArithmetic(BinaryOperator &op, const DataLayout &layout) {
   Value *x;
   IRBuilder<> builder(&op);
-  // Includes increments, decrements and the final tag of an accumulator
-  // with an odd seed and even contributions.
   if (match(&op, m_Or(m_Value(x), m_One()))) {
     if (isTagged(x, layout))
       return x;
@@ -82,12 +70,9 @@ Value *simplifyArithmetic(BinaryOperator &op, const DataLayout &layout) {
       return x;
   }
 
-  // Clearing an odd operand's tag is subtraction by one. This exposes
-  // a + b - 1 to instruction selection without assuming signed no-wrap.
   if (match(&op, m_And(m_Value(x), m_SpecificInt(-2))) && isTagged(x, layout))
     return builder.CreateSub(x, ConstantInt::get(x->getType(), 1));
 
-  // Keep the first multiplicand scaled, even for an unknown element type.
   if (match(&op, m_Mul(m_LShr(m_Value(x), m_One()), m_SpecificInt(2))) ||
       match(&op, m_Shl(m_LShr(m_Value(x), m_One()), m_One())))
     return builder.CreateAnd(x, ~uint64_t(1));
@@ -100,9 +85,7 @@ Value *simplifyArithmetic(BinaryOperator &op, const DataLayout &layout) {
   return nullptr;
 }
 
-// A single-block loop with invariant store addresses and no other memory
-// accesses or calls can publish just the last iteration's stores, in order.
-// A dedicated exit edge preserves the zero-trip path and exit PHIs.
+
 bool sinkStores(BasicBlock &block) {
   Instruction *term = block.getTerminator();
   if (term->getNumSuccessors() != 2)
@@ -133,9 +116,6 @@ bool sinkStores(BasicBlock &block) {
   return true;
 }
 
-// Belem accepts strings and S-expressions too. Only inspect the header
-// after checking both argument tags, and retain Belem for diagnostics,
-// other object layouts and out-of-range indices.
 void specializeArrayRead(CallInst &call) {
   Value *object = call.getArgOperand(0), *index = call.getArgOperand(1);
   BasicBlock *entry = call.getParent();
@@ -173,7 +153,6 @@ void specializeArrayRead(CallInst &call) {
   Value *element = b.CreateLoad(b.getInt64Ty(), slot);
   b.CreateBr(join);
 
-  // Match Belem's BOX((char)contents[i]), including host char signedness.
   b.SetInsertPoint(string);
   Value *byte = b.CreateLoad(b.getInt8Ty(), b.CreateGEP(b.getInt8Ty(), base, offset));
   Value *ch = b.CreateIntCast(byte, b.getInt64Ty(), CHAR_MIN < 0);
@@ -206,8 +185,6 @@ PreservedAnalyses lllama::FixnumPass::run(Function &function,
           rewrites.emplace_back(op, replacement);
     } else if (auto *call = dyn_cast<CallInst>(&inst)) {
       auto *callee = call->getCalledFunction();
-      // Constant indices are common in pattern matching on S-expressions.
-      // Avoid expanding those calls into multiple basic blocks.
       if (callee && callee->getName() == "Belem" && call->arg_size() == 2 &&
           call->getType()->isIntegerTy(64) &&
           call->getArgOperand(0)->getType()->isIntegerTy(64) &&
