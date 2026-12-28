@@ -20,6 +20,7 @@ ptrt *lama_frame = nullptr;
 #include "bc_ir_internal.hpp"
 #include "decode.hpp"
 #include "function_emitter.hpp"
+#include "fixnum_pass.hpp"
 #include "lllama/log.hpp"
 #include "modules.hpp"
 
@@ -66,6 +67,7 @@ static void optimize_module(Module &module) {
   function_pm.addPass(InstCombinePass());
   function_pm.addPass(ReassociatePass());
   function_pm.addPass(GVNPass());
+  function_pm.addPass(lllama::FixnumPass());
   function_pm.addPass(SimplifyCFGPass());
 
   for (Function &function : module) {
